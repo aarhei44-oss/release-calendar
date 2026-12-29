@@ -35,7 +35,7 @@ export default function PrivacyPolicyPage() {
     <div className="mx-auto flex max-w-3xl flex-col gap-10 px-4 py-16">
       <header className="flex flex-col gap-2">
         <h1 className="text-3xl font-bold">Privacy Policy</h1>
-        <p className="text-sm text-gray-500 dark:text-gray-500">Last updated: November 16, 2026</p>
+        <p className="text-sm text-gray-500 dark:text-gray-500">Last updated: December 29, 2026</p>
       </header>
 
       <Section title="Overview">
@@ -174,8 +174,9 @@ export default function PrivacyPolicyPage() {
           erase your account and everything attached to it (including your subscriptions, notes, comments,
           follows, reactions, alert settings, and Google sign-in link) within 30 days of your request. If you
           sign back in during those 30 days, the deletion is cancelled and your account is restored (without the
-          alert settings or Premium subscription, which are cleared when you delete). Any backup copies are overwritten on our regular backup rotation, which is also
-          within 30 days. If you need your data erased sooner, email us.
+          alert settings or Premium subscription, which are cleared when you delete). Copies of your data in our
+          backups are not erased at the same moment: they are removed as our regular backup rotation replaces
+          them, within 30 days after your account is erased. If you need your data erased sooner, email us.
         </p>
         <p>
           One exception: if we ban an account for violating our Terms, we keep the (inactive) account record,
