@@ -131,12 +131,31 @@ function CheckoutResultBanner({ result, isPremium }: { result: "success" | "canc
   );
 }
 
+// Landing banner for a billing action refused by its per-user rate limit (see
+// runBillingAction in actions.ts) -- shown instead of the generic production
+// error page, which would tell a would-be buyer nothing.
+function BillingRateLimitedBanner() {
+  return (
+    <div
+      role="status"
+      className="rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
+    >
+      <strong>Too many billing requests in a short time.</strong> Please wait a few minutes and try again. If this
+      keeps happening, email{" "}
+      <a href={`mailto:${SUPPORT_EMAIL}`} className="underline">
+        {SUPPORT_EMAIL}
+      </a>
+      .
+    </div>
+  );
+}
+
 export default async function PremiumPage({
   searchParams,
 }: {
-  searchParams: Promise<{ checkout?: string }>;
+  searchParams: Promise<{ checkout?: string; billing?: string }>;
 }) {
-  const { checkout } = await searchParams;
+  const { checkout, billing } = await searchParams;
   const session = await getServerSession(authOptions);
   const checkoutOpen = isCheckoutOpen();
   const managedPayments = isManagedPaymentsEnabled();
@@ -148,6 +167,7 @@ export default async function PremiumPage({
       {session?.user && (checkout === "success" || checkout === "cancelled") && (
         <CheckoutResultBanner result={checkout} isPremium={!!session.user.isPremium} />
       )}
+      {session?.user && billing === "rate-limited" && <BillingRateLimitedBanner />}
       <section className="flex flex-col items-center gap-3 text-center">
         <h1 className="text-3xl font-bold sm:text-4xl">Free vs. Premium</h1>
         <p className="max-w-xl text-gray-600 dark:text-gray-400">
