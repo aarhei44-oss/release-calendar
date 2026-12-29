@@ -3,8 +3,11 @@ import { authOptions } from "@/app/auth";
 import { SITE_URL } from "@/lib/siteUrl";
 import { isBot, normalizePath, recordPageView, referrerHost } from "@/lib/analytics/pageViews";
 import { getClientIp, ipBucket } from "@/lib/clientIp";
-import { checkRateLimit, RateLimitError } from "@/lib/rateLimit";
+import { createRateLimiter, RateLimitError } from "@/lib/rateLimit";
 import { logEvent } from "@/lib/logger";
+
+/** Its own key store: a flood of per-IP keys here must never evict the site's other rate limits. */
+const checkTrackLimit = createRateLimiter();
 
 /** A real beacon is ~100 bytes; anything near this is not one. */
 const MAX_BODY_BYTES = 2048;
@@ -29,8 +32,8 @@ export async function POST(request: Request) {
     // Throttle before doing any work: the session lookup and DB write are what a flood would cost us.
     const ip = getClientIp(request.headers);
     try {
-      checkRateLimit("track:global", GLOBAL_LIMIT);
-      checkRateLimit(`track:ip:${ipBucket(ip)}`, PER_IP_LIMIT);
+      checkTrackLimit("global", GLOBAL_LIMIT);
+      checkTrackLimit(`ip:${ipBucket(ip)}`, PER_IP_LIMIT);
     } catch (error) {
       if (error instanceof RateLimitError) return new Response(null, { status: 429 });
       throw error;

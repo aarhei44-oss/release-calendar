@@ -1,5 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { checkRateLimit, RateLimitError } from "@/lib/rateLimit";
+import { checkRateLimit, createRateLimiter, RateLimitError } from "@/lib/rateLimit";
+
+describe("createRateLimiter", () => {
+  it("keeps separate limiters isolated, so a flood on one cannot evict another's keys", () => {
+    const comments = createRateLimiter(100);
+    const beacon = createRateLimiter(100);
+    comments("user-1", { max: 1, windowMs: 60_000 });
+    expect(() => comments("user-1", { max: 1, windowMs: 60_000 })).toThrow(RateLimitError);
+
+    // Far past the beacon limiter's cap -- this would have pushed user-1 out of a shared store.
+    for (let i = 0; i < 1_000; i++) beacon(`ip-${i}`, { max: 1, windowMs: 60_000 });
+
+    expect(() => comments("user-1", { max: 1, windowMs: 60_000 })).toThrow(RateLimitError);
+  });
+});
 
 describe("checkRateLimit", () => {
   it("allows calls up to the max within the window", () => {

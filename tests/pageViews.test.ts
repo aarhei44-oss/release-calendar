@@ -131,6 +131,20 @@ describe("tracking beacon and report", () => {
     expect(await prisma.pageView.count()).toBe(61);
   });
 
+  it("never fails the request when recording breaks", async () => {
+    const spy = vi.spyOn(prisma.pageView, "create").mockRejectedValueOnce(new Error("database is locked"));
+    const res = await beacon({ path: "/" }, { "x-real-ip": "198.51.100.203" });
+    spy.mockRestore();
+    expect(res.status).toBe(204);
+    expect(await prisma.pageView.count()).toBe(0);
+  });
+
+  it("never fails the request when the session lookup breaks", async () => {
+    mockGetServerSession.mockRejectedValueOnce(new Error("session store down"));
+    const res = await beacon({ path: "/" }, { "x-real-ip": "198.51.100.204" });
+    expect(res.status).toBe(204);
+  });
+
   it("refuses an oversized body before parsing it", async () => {
     const res = await beacon({ path: "/", referrer: "x".repeat(5000) }, { "x-real-ip": "198.51.100.201" });
     expect(res.status).toBe(413);
