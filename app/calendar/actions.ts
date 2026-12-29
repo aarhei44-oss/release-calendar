@@ -32,22 +32,72 @@ import { requireUser, requirePremium, ForbiddenError } from "@/lib/authGuards";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { withActionLogging } from "@/lib/logger";
 import { assertCommentContentAllowed } from "@/lib/moderation/contentFilter";
+import {
+  MAX_ENUM_FILTER_ENTRIES,
+  MAX_ID_LENGTH,
+  MAX_INSTALL_IDS,
+  MAX_RANGE_DAYS,
+  MAX_SEARCH_LENGTH,
+} from "./filterLimits";
 
 const releaseEventType = z.enum(["SHELF", "PRERELEASE", "PROMO", "SPECIAL"]);
 const releaseStatus = z.enum(["RUMORED", "ANNOUNCED", "CONFIRMED", "RELEASED", "CANCELLED"]);
 const dateType = z.enum(["EXACT", "RANGE", "WINDOW", "TBD"]);
 
-const filtersSchema = z.object({
-  installIds: z.array(z.string()).optional(),
-  types: z.array(releaseEventType).optional(),
-  statuses: z.array(releaseStatus).optional(),
-  search: z.string().max(200).optional(),
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
-  dateTypes: z.array(dateType).optional(),
-});
+/**
+ * An array whose *length* is checked before any element is. Order matters:
+ * zod reports one issue per bad element before it applies .max(), so a plain
+ * z.array(elem).max(n) handed 100k junk values builds a 100k-issue error whose
+ * message withActionLogging then writes to the log in full (megabytes from a
+ * single 1MB request). Piping from z.array(z.unknown()) stops at one too_big.
+ */
+function boundedArray<T extends z.ZodType>(element: T, max: number) {
+  return z.array(z.unknown()).max(max).pipe(z.array(element));
+}
 
-export async function getFilteredEvents(input: z.infer<typeof filtersSchema>) {
+/** Bounded, then de-duplicated: the /calendar URL passes repeats straight through (?types=SHELF,SHELF), which are harmless and shouldn't be an error. */
+function enumFilter<T extends z.ZodType<string>>(element: T) {
+  return boundedArray(element, MAX_ENUM_FILTER_ENTRIES).transform((values) => [...new Set(values)]);
+}
+
+const MAX_RANGE_MS = MAX_RANGE_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * Public and unauthenticated, so every input is bounded -- see filterLimits.ts.
+ * The date rule is what bounds the result size: a query must either name a
+ * from..to window of at most MAX_RANGE_DAYS, or be exactly the Unconfirmed
+ * tab's undated query (dateTypes ["TBD"], no range -- TBD events have no date
+ * a range could check). A one-sided or absent range would otherwise mean
+ * "every event ever tracked", which no page asks for. No row `take` on top of
+ * this: the largest request allowed is one a real page already makes, and a
+ * cap could only silently cut the Unconfirmed tab short.
+ */
+const filtersSchema = z
+  .object({
+    installIds: boundedArray(z.string().min(1).max(MAX_ID_LENGTH), MAX_INSTALL_IDS).optional(),
+    types: enumFilter(releaseEventType).optional(),
+    statuses: enumFilter(releaseStatus).optional(),
+    search: z.string().max(MAX_SEARCH_LENGTH).optional(),
+    from: z.coerce.date().optional(),
+    to: z.coerce.date().optional(),
+    dateTypes: enumFilter(dateType).optional(),
+  })
+  .superRefine((filters, ctx) => {
+    const { from, to, dateTypes } = filters;
+    if (from && to) {
+      const span = to.getTime() - from.getTime();
+      if (span < 0) ctx.addIssue({ code: "custom", path: ["to"], message: "to must not be before from" });
+      else if (span > MAX_RANGE_MS) {
+        ctx.addIssue({ code: "custom", path: ["to"], message: `date range may span at most ${MAX_RANGE_DAYS} days` });
+      }
+    } else if (from || to) {
+      ctx.addIssue({ code: "custom", path: [from ? "to" : "from"], message: "from and to must be given together" });
+    } else if (!(dateTypes?.length === 1 && dateTypes[0] === "TBD")) {
+      ctx.addIssue({ code: "custom", path: ["from"], message: 'a from/to range is required unless dateTypes is ["TBD"]' });
+    }
+  });
+
+export async function getFilteredEvents(input: z.input<typeof filtersSchema>) {
   return withActionLogging("calendar.getFilteredEvents", async () => {
     const filters = filtersSchema.parse(input);
     const events = await repoGetFilteredEvents(filters);

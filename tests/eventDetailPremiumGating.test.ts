@@ -114,24 +114,28 @@ describe("getEventDetail premium gating on productSet.imageUrl", () => {
   });
 });
 
+// The fixture events are all undated, so this is the Unconfirmed tab's query --
+// the action refuses an unbounded {} (see filtersSchema in actions.ts).
+const UNCONFIRMED_TAB = { dateTypes: ["TBD" as const] };
+
 describe("getFilteredEvents premium gating on productSet.imageUrl (list view)", () => {
   it("never sends real imageUrls to an anonymous caller browsing the public calendar", async () => {
     mockGetServerSession.mockResolvedValueOnce(null);
-    const events = await getFilteredEvents({});
+    const events = await getFilteredEvents(UNCONFIRMED_TAB);
     const withImage = events.find((e) => e.id === eventWithImageId);
     expect(withImage?.productSet.imageUrl).toBeNull();
   });
 
   it("never sends real imageUrls to a signed-in, non-premium caller", async () => {
     mockGetServerSession.mockResolvedValueOnce(sessionFor({ isPremium: false }));
-    const events = await getFilteredEvents({});
+    const events = await getFilteredEvents(UNCONFIRMED_TAB);
     const withImage = events.find((e) => e.id === eventWithImageId);
     expect(withImage?.productSet.imageUrl).toBeNull();
   });
 
   it("sends real imageUrls to a premium caller", async () => {
     mockGetServerSession.mockResolvedValueOnce(sessionFor({ isPremium: true }));
-    const events = await getFilteredEvents({});
+    const events = await getFilteredEvents(UNCONFIRMED_TAB);
     const withImage = events.find((e) => e.id === eventWithImageId);
     expect(withImage?.productSet.imageUrl).toBe("https://example.com/secret-marketing-image.png");
   });

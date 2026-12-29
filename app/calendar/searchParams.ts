@@ -1,4 +1,5 @@
 import type { ReleaseEventType, ReleaseStatus } from "@/app/generated/prisma/client";
+import { MAX_ID_LENGTH, MAX_INSTALL_IDS, MAX_SEARCH_LENGTH } from "./filterLimits";
 
 export const CALENDAR_TABS = ["calendar", "list", "upcoming", "unconfirmed"] as const;
 
@@ -33,22 +34,28 @@ function parseMonth(value: string | undefined): string {
   return currentMonth();
 }
 
+// The parsers below *clamp* to filterLimits.ts rather than rejecting: their
+// output feeds getFilteredEvents' schema, which throws past those limits, and a
+// long or hand-edited /calendar link should still render a page, not an error.
+
 function parseCsv<T extends string>(value: string | undefined, allowed: T[]): T[] {
   if (!value) return [];
   const set = new Set(allowed);
-  return value
+  const values = value
     .split(",")
     .map((v) => v.trim())
     .filter((v): v is T => set.has(v as T));
+  return [...new Set(values)];
 }
 
-/** Like parseCsv, but for values (e.g. DB ids) that aren't drawn from a fixed enum. */
+/** Like parseCsv, but for values (e.g. DB ids) that aren't drawn from a fixed enum. Over-long values can't be ids and are dropped; past MAX_INSTALL_IDS the rest are ignored. */
 function parseIdCsv(value: string | undefined): string[] {
   if (!value) return [];
-  return value
+  const values = value
     .split(",")
     .map((v) => v.trim())
-    .filter((v) => v.length > 0);
+    .filter((v) => v.length > 0 && v.length <= MAX_ID_LENGTH);
+  return [...new Set(values)].slice(0, MAX_INSTALL_IDS);
 }
 
 function isCalendarTab(value: string | undefined): value is CalendarTab {
@@ -103,7 +110,7 @@ export function parseCalendarSearchParams(
     installIds: parseIdCsv(first(raw.installIds)),
     types: parseCsv(first(raw.types), RELEASE_EVENT_TYPES),
     statuses: parseCsv(first(raw.statuses), RELEASE_STATUSES),
-    search: first(raw.search)?.trim() ?? "",
+    search: first(raw.search)?.trim().slice(0, MAX_SEARCH_LENGTH) ?? "",
     eventId: first(raw.eventId) ?? null,
   };
 }
