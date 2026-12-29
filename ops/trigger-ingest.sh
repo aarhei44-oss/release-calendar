@@ -24,8 +24,11 @@ fi
 # Fire-and-forget on the server side (202 Accepted); this just confirms the
 # trigger itself was accepted, not that the run succeeded -- see the admin
 # System tab or ScanRun for that.
+#
+# 127.0.0.1, not localhost: see trigger-news.sh -- the app publishes on IPv4
+# loopback only, and localhost resolves to ::1 first on the droplet.
 HTTP_CODE=$(curl -s -o /tmp/trigger-ingest-response.json -w '%{http_code}' \
-  -X POST http://localhost:3000/api/ingest/run \
+  -X POST http://127.0.0.1:3000/api/ingest/run \
   -H "Authorization: Bearer $TOKEN")
 
 echo "[trigger-ingest] $(date -u +%FT%TZ) HTTP $HTTP_CODE $(cat /tmp/trigger-ingest-response.json)"

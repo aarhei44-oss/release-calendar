@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/prisma";
-import { runNewsFetch, NEWS_RETENTION_DAYS } from "@/lib/news/fetchFeeds";
+import { runNewsFetch, startNewsFetch, NEWS_RETENTION_DAYS, NEWS_RUN_COOLDOWN_MS } from "@/lib/news/fetchFeeds";
 
 /**
  * lib/news/fetchFeeds.ts's policy: conditional requests, per-source fault
@@ -40,6 +40,26 @@ async function createSource(overrides: Partial<{ feedUrl: string; enabled: boole
 // database, so a leftover source from an earlier test would otherwise also
 // receive whatever body the current test's mock returns and could win
 // ownership of that test's item via the upsert-by-url dedup.
+//
+// runNewsFetch goes through the process-wide run guard (one pass at a time,
+// then NEWS_RUN_COOLDOWN_MS), so each test -- and each repeat pass within a
+// test -- first moves the clock past the cooldown. Only Date is faked.
+function pastCooldown() {
+  vi.setSystemTime(Date.now() + NEWS_RUN_COOLDOWN_MS + 1);
+}
+
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+});
+
+afterAll(() => {
+  vi.useRealTimers();
+});
+
+beforeEach(() => {
+  pastCooldown();
+});
+
 afterEach(async () => {
   await prisma.newsItem.deleteMany({ where: { source: { feedUrl: { contains: "news-fetch.example" } } } });
   await prisma.newsFeedSource.deleteMany({ where: { feedUrl: { contains: "news-fetch.example" } } });
@@ -60,7 +80,8 @@ describe("runNewsFetch: fetching and storing", () => {
     );
 
     const result = await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
-    expect(result.sourcesFetched).toBeGreaterThanOrEqual(1);
+    expect(result.skipped).toBe(false);
+    if (!result.skipped) expect(result.sourcesFetched).toBeGreaterThanOrEqual(1);
 
     const items = await prisma.newsItem.findMany({ where: { sourceId: source.id }, orderBy: { publishedAt: "desc" } });
     expect(items).toHaveLength(2);
@@ -79,7 +100,8 @@ describe("runNewsFetch: fetching and storing", () => {
     const fetchImpl = vi.fn(async () => response(200, body));
 
     await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
-    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+    pastCooldown();
+    expect((await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch })).skipped).toBe(false);
 
     const items = await prisma.newsItem.findMany({ where: { sourceId: source.id } });
     expect(items).toHaveLength(1);
@@ -125,6 +147,75 @@ describe("runNewsFetch: fetching and storing", () => {
     await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
 
     expect(fetchImpl.mock.calls.some((call) => call[0] === disabled.feedUrl)).toBe(false);
+  });
+});
+
+describe("runNewsFetch: per-source timeout", () => {
+  /** A fetch that never answers on its own, only when its signal aborts -- like a host that accepts and then stalls. */
+  const hangingFetch: FetchMock = (_url, init) =>
+    new Promise((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+    });
+
+  it("gives up on a stalled source, records the timeout, and still fetches the rest", async () => {
+    const stalled = await createSource();
+    const healthy = await createSource();
+    const fetchImpl = vi.fn<FetchMock>(async (url, init) => {
+      if (url === stalled.feedUrl) return hangingFetch(url, init);
+      return response(200, rssFeed([{ title: "Arrived", link: `${healthy.feedUrl}/ok`, pubDate: "Thu, 17 Sep 2026 12:00:00 GMT" }]));
+    });
+
+    const result = await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch, sourceTimeoutMs: 20 });
+    expect(result.skipped).toBe(false);
+
+    const stalledRow = await prisma.newsFeedSource.findUniqueOrThrow({ where: { id: stalled.id } });
+    expect(stalledRow.lastError).toMatch(/^Timed out after/);
+    expect(await prisma.newsItem.count({ where: { sourceId: healthy.id } })).toBe(1);
+  });
+
+  it("passes every request an abort signal", async () => {
+    const source = await createSource();
+    const fetchImpl = vi.fn<FetchMock>(async () => response(304));
+
+    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+
+    const init = fetchImpl.mock.calls.find((call) => call[0] === source.feedUrl)?.[1];
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe("run guard", () => {
+  it("refuses a second pass while one is in flight, then cools down after it finishes", async () => {
+    const source = await createSource();
+    // Only the first fetch of this source is held; later passes answer at once.
+    const gate: { release?: () => void } = {};
+    const fetchImpl = vi.fn<FetchMock>(
+      (url) =>
+        new Promise((resolve) => {
+          if (url === source.feedUrl && !gate.release) {
+            gate.release = () => resolve(response(304));
+          } else {
+            resolve(response(304));
+          }
+        }),
+    );
+    const options = { fetch: fetchImpl as unknown as typeof globalThis.fetch };
+
+    const first = startNewsFetch(options);
+    expect(first.started).toBe(true);
+    expect(startNewsFetch(options)).toEqual({ started: false, reason: "already-running" });
+    expect(await runNewsFetch(options)).toEqual({ skipped: true, reason: "already-running" });
+
+    await vi.waitFor(() => expect(gate.release).toBeDefined());
+    gate.release?.();
+    if (first.started) await first.completed;
+    expect(fetchImpl.mock.calls.filter((call) => call[0] === source.feedUrl)).toHaveLength(1);
+
+    // Freshly finished: the full cooldown remains (the clock is frozen between the two lines).
+    expect(startNewsFetch(options)).toEqual({ started: false, reason: "cooling-down", retryAfterMs: NEWS_RUN_COOLDOWN_MS });
+
+    pastCooldown();
+    expect((await runNewsFetch(options)).skipped).toBe(false);
   });
 });
 

@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { requireAdmin } from "@/lib/authGuards";
-import { runNewsFetch } from "@/lib/news/fetchFeeds";
+import { startNewsFetch } from "@/lib/news/fetchFeeds";
 import { logEvent } from "@/lib/logger";
 
 /**
@@ -9,11 +9,19 @@ import { logEvent } from "@/lib/logger";
  *
  * Structural copy of app/api/ingest/run/route.ts's own auth/trigger shape --
  * see that file's doc comment for why an external cron hitting an HTTP
- * endpoint is preferred over an in-process scheduler. This pipeline has no
- * JobLock/ScanRun of its own (see fetchFeeds.ts's doc comment on why it's
- * deliberately simpler than ingest), so there's no "already running" case to
- * report here -- a second call while one is in flight just runs a second
- * pass over the same sources, each upserting by URL.
+ * endpoint is preferred over an in-process scheduler.
+ *
+ * This used to have no "already running" case on purpose: a second call while
+ * one was in flight just ran a second pass, each upserting by URL. That was
+ * reversed in the 2026-12-29 hardening -- N parallel triggers meant N passes
+ * each fetching every source (enough to get the droplet's IP rate-limited or
+ * blocked by feed hosts) and N sets of concurrent SQLite writes. The guard now
+ * lives in fetchFeeds.ts's startNewsFetch (so any future caller gets it too):
+ * one pass at a time, then a 15-minute cooldown, for every caller. Refusals
+ * are 409 (in flight, same as ingest) and 429 + Retry-After (cooldown).
+ *
+ * Auth runs before the guard is consulted, so an unauthorized caller always
+ * gets the same 401 and can't learn whether a run is in flight.
  *
  * Uses its own NEWS_TRIGGER_TOKEN rather than reusing INGEST_TRIGGER_TOKEN --
  * least-privilege, matching this repo's existing pattern of scoping secrets
@@ -71,11 +79,33 @@ export async function POST(request: Request) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  const started = startNewsFetch();
+
+  if (!started.started) {
+    logEvent({ action: "news.trigger", outcome: "skipped", via: auth.via, userId: auth.userId, reason: started.reason });
+    // Non-2xx on purpose, so ops/trigger-news.sh exits 1 and cron mails: with
+    // per-source timeouts a pass can't still be running 6h later, and cron
+    // can't land in a cooldown unless something else just ran -- either way,
+    // worth a human looking.
+    if (started.reason === "already-running") {
+      return Response.json({ status: "already-running" }, { status: 409 });
+    }
+    const retryAfterSeconds = Math.ceil(started.retryAfterMs / 1000);
+    return Response.json(
+      { status: "cooling-down", retryAfterSeconds },
+      { status: 429, headers: { "Retry-After": String(retryAfterSeconds) } },
+    );
+  }
+
   // Fire-and-forget, mirroring /api/ingest/run: a fetch pass across every
   // enabled source can outlast a cron client's or reverse proxy's patience.
   // Each source records its own outcome (lastFetchedAt/lastEtag/lastError),
   // which the admin System tab reads -- nothing is lost by not waiting.
-  runNewsFetch()
+  //
+  // The catch is not optional: startNewsFetch chains the guard's release into
+  // `completed` but attaches no handler, so dropping it here would turn a
+  // failed run into an unhandled rejection.
+  started.completed
     .then((result) => {
       logEvent({
         action: "news.trigger.background",

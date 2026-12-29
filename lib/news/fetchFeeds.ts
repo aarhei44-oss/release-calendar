@@ -7,9 +7,49 @@ import type { NewsItemInput } from "@/data/news/newsRepo";
 // there's no reason to purge it on the same clock.
 export const NEWS_RETENTION_DAYS = 90;
 
+// Entry points: startNewsFetch (fire-and-forget, used by app/api/news/run) and
+// runNewsFetch (awaiting). Both go through the run guard at the bottom of this
+// file.
+
+/**
+ * How long one source gets, headers and body together. Without a deadline a
+ * host that accepts the connection and then trickles bytes holds the run open
+ * indefinitely (undici's own timeouts are per-phase and reset on every chunk),
+ * and because of the run guard below, a run that never ends is news that never
+ * updates again until the process restarts. 30s is far beyond what any healthy
+ * feed takes, and bounds a whole run at roughly sources x 30s.
+ */
+export const NEWS_SOURCE_TIMEOUT_MS = 30_000;
+
+/**
+ * Minimum gap between the end of one run and the start of the next, for every
+ * caller (cron token and admin session alike).
+ *
+ * The in-flight guard alone only serializes runs: a caller stuck in a loop
+ * (a mistyped crontab, a retrying script, a leaked token) would still get
+ * back-to-back passes, each hitting every source's host. Conditional GET does
+ * not soften that everywhere -- only sources that hand out an ETag get a 304,
+ * and forum RSS (XenForo) typically does not -- so without this, one
+ * misbehaving trusted caller could get the droplet's IP rate-limited or
+ * blocked by feed hosts that took real effort to find. Cron runs every 6h, so
+ * this never touches normal operation. The host cron calls 127.0.0.1:3000
+ * directly, so nginx's per-IP limits never see it; this is the only brake on
+ * that path.
+ *
+ * Measured from when a run *finishes*, success or failure: a failed run still
+ * hit every host it reached.
+ */
+export const NEWS_RUN_COOLDOWN_MS = 15 * 60 * 1000;
+
 const parser = new Parser();
 
 type EnabledSource = Awaited<ReturnType<typeof newsRepo.listEnabledSources>>[number];
+
+type FetchOptions = {
+  fetch?: typeof globalThis.fetch;
+  /** Overrides NEWS_SOURCE_TIMEOUT_MS -- the same seam as `fetch`, so a timeout is testable without waiting 30s. */
+  sourceTimeoutMs?: number;
+};
 
 /** One source's fetch, isolated so a single feed failing (dead URL, malformed
  * XML, a timeout) never stops the rest of the run -- same principle
@@ -19,12 +59,19 @@ type EnabledSource = Awaited<ReturnType<typeof newsRepo.listEnabledSources>>[num
  * lib/ingest/fetch.ts's fetchConditional uses -- production passes
  * globalThis.fetch (the default), tests pass a canned one. Not a test-only
  * back door. */
-async function fetchOneSource(source: EnabledSource, fetchImpl: typeof globalThis.fetch): Promise<void> {
+async function fetchOneSource(
+  source: EnabledSource,
+  fetchImpl: typeof globalThis.fetch,
+  timeoutMs: number,
+): Promise<void> {
   try {
     const headers: Record<string, string> = {};
     if (source.lastEtag) headers["If-None-Match"] = source.lastEtag;
 
-    const response = await fetchImpl(source.feedUrl, { headers });
+    // One signal for the request *and* the body read below: aborting it
+    // aborts response.text() too, so a slow-trickling body is covered.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const response = await fetchImpl(source.feedUrl, { headers, signal });
 
     if (response.status === 304) {
       await newsRepo.recordFetchOutcome(source.id, {});
@@ -55,27 +102,116 @@ async function fetchOneSource(source: EnabledSource, fetchImpl: typeof globalThi
     await newsRepo.upsertItems(source.id, items);
     await newsRepo.recordFetchOutcome(source.id, { etag: response.headers.get("etag") });
   } catch (error) {
+    const timedOut = error instanceof Error && error.name === "TimeoutError";
     await newsRepo.recordFetchOutcome(source.id, {
-      error: error instanceof Error ? error.message : "Unknown fetch error",
+      error: timedOut
+        ? `Timed out after ${Math.round(timeoutMs / 1000)}s`
+        : error instanceof Error
+          ? error.message
+          : "Unknown fetch error",
     });
   }
 }
 
-/** Entry point for the trigger route (app/api/news/run). Sources are fetched
- * one at a time, deliberately not concurrently: this is SQLite (single
- * writer), and lib/ingest/orchestrate.ts's own history is exactly this
- * lesson -- concurrent Prisma writes against it race. A handful of feeds on
- * a 6h cadence has no real need for the network-level concurrency ingest's
- * dozens of providers use; the isolation that matters here is per-source
- * error handling, not parallelism, and fetchOneSource already provides that. */
-export async function runNewsFetch(options: { fetch?: typeof globalThis.fetch } = {}): Promise<{
-  sourcesFetched: number;
-}> {
+/** One full pass. Sources are fetched one at a time, deliberately not
+ * concurrently: this is SQLite (single writer), and lib/ingest/orchestrate.ts's
+ * own history is exactly this lesson -- concurrent Prisma writes against it
+ * race. A handful of feeds on a 6h cadence has no real need for the
+ * network-level concurrency ingest's dozens of providers use; the isolation
+ * that matters here is per-source error handling, not parallelism, and
+ * fetchOneSource already provides that.
+ *
+ * Not exported: the only ways in are startNewsFetch/runNewsFetch below, so
+ * nothing can start a pass without going through the run guard. */
+async function fetchAllSources(options: FetchOptions): Promise<NewsFetchResult> {
   const fetchImpl = options.fetch ?? globalThis.fetch;
+  const timeoutMs = options.sourceTimeoutMs ?? NEWS_SOURCE_TIMEOUT_MS;
   const sources = await newsRepo.listEnabledSources();
   for (const source of sources) {
-    await fetchOneSource(source, fetchImpl);
+    await fetchOneSource(source, fetchImpl, timeoutMs);
   }
   await newsRepo.pruneOldItems(NEWS_RETENTION_DAYS);
   return { sourcesFetched: sources.length };
+}
+
+// ---------------------------------------------------------------------------
+// Run guard
+//
+// At most one pass at a time, and none within NEWS_RUN_COOLDOWN_MS of the last
+// one finishing. This used to be deliberately absent ("a second call while one
+// is in flight just runs a second pass, each upserting by URL") -- true for the
+// data, wrong for everything else: N parallel triggers meant N passes each
+// hitting every feed host at once (the fastest way to get the droplet's IP
+// blocked), and N sets of concurrent SQLite writes, which the one-at-a-time
+// loop above exists to avoid.
+//
+// In memory rather than a JobLock row (which ingest uses): production is one
+// container on one SQLite volume, and a deploy stops the old container before
+// starting the new one, so there is never a second process to coordinate with.
+// In memory, a crash mid-run clears the guard by itself; a DB lock would need a
+// TTL longer than the longest run plus stale-lock recovery. If this ever runs
+// as more than one instance, switch to ingestRepo.acquireJobLock under its OWN
+// job name (never ingest's "crawler" -- news and ingest must not block each
+// other). The cooldown also resets on restart, which is fine: restarts are not
+// something a misbehaving caller controls.
+//
+// Kept on globalThis, like lib/prisma.ts's client, so there is exactly one guard
+// even if the bundler or dev-mode hot reload instantiates this module twice.
+// ---------------------------------------------------------------------------
+
+export type NewsFetchResult = { sourcesFetched: number };
+
+type GuardState = { running: boolean; lastFinishedAt: number | null };
+
+const globalForNewsGuard = globalThis as unknown as { newsFetchGuard?: GuardState };
+const guard: GuardState = (globalForNewsGuard.newsFetchGuard ??= { running: false, lastFinishedAt: null });
+
+export type StartNewsFetchResult =
+  | { started: false; reason: "already-running" }
+  | { started: false; reason: "cooling-down"; retryAfterMs: number }
+  | { started: true; completed: Promise<NewsFetchResult> };
+
+/**
+ * Starts a pass if the guard allows one, and returns without waiting for it --
+ * the split mirrors lib/ingest/orchestrate.ts's startIngest, for the same
+ * reason: the trigger route must answer "did it start" immediately and let the
+ * pass run in the background.
+ *
+ * Deliberately synchronous: the check and the claim happen with no `await`
+ * between them, so two requests can never both see the guard free.
+ *
+ * The caller owns `completed` and must attach a `.catch` (a fire-and-forget
+ * caller that drops it turns a failed run into an unhandled rejection). The
+ * guard's release is chained into that same promise, so it runs whether the
+ * pass resolves or rejects. fetchAllSources is an `async` function, so even an
+ * error thrown before its first `await` arrives as a rejection rather than
+ * escaping here with the guard still claimed.
+ */
+export function startNewsFetch(options: FetchOptions = {}): StartNewsFetchResult {
+  if (guard.running) return { started: false, reason: "already-running" };
+
+  if (guard.lastFinishedAt !== null) {
+    const elapsed = Date.now() - guard.lastFinishedAt;
+    // `elapsed >= 0`: a wall clock stepped backwards must not stretch the
+    // cooldown into an outage.
+    if (elapsed >= 0 && elapsed < NEWS_RUN_COOLDOWN_MS) {
+      return { started: false, reason: "cooling-down", retryAfterMs: NEWS_RUN_COOLDOWN_MS - elapsed };
+    }
+  }
+
+  guard.running = true;
+  const completed = fetchAllSources(options).finally(() => {
+    guard.running = false;
+    guard.lastFinishedAt = Date.now();
+  });
+  return { started: true, completed };
+}
+
+/** Awaiting form of startNewsFetch, for callers that want the result rather than a background run. Same guard. */
+export async function runNewsFetch(
+  options: FetchOptions = {},
+): Promise<{ skipped: true; reason: "already-running" | "cooling-down" } | ({ skipped: false } & NewsFetchResult)> {
+  const started = startNewsFetch(options);
+  if (!started.started) return { skipped: true, reason: started.reason };
+  return { skipped: false, ...(await started.completed) };
 }
