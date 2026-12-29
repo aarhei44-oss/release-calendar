@@ -62,13 +62,14 @@ export function retentionCutoffDays(olderThanDays: number = RETENTION_DAYS): num
  * date, so the forward window says nothing about it.
  */
 export async function runRetentionCleanupPass(
-  params: { installIds?: string[]; olderThanDays?: number; excludeEventIds?: string[] } = {},
+  params: { installIds?: string[]; olderThanDays?: number; excludeEventIds?: string[]; now?: Date } = {},
 ): Promise<RetentionCleanupResult> {
   return withActionLogging("ingest.runRetentionCleanupPass", async () => {
     const eventsDeleted = await ingestRepo.deleteOldEvents(
       params.installIds,
       retentionCutoffDays(params.olderThanDays),
       params.excludeEventIds,
+      params.now,
     );
     const productSetsPurged = await ingestRepo.deleteStaleArchivedProductSets(
       params.installIds,

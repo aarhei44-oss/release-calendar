@@ -22,6 +22,9 @@ import type { Candidate } from "@/lib/ingest/types";
 
 const GAME_SLUG = `ingest-replay-test-${crypto.randomUUID()}`;
 
+/** Pinned: the fixture dates below are calendar dates, so the real clock would eventually make them "released". */
+const NOW = new Date("2026-09-04T20:00:00.000Z");
+
 let installId: string;
 let scanRunId: string;
 
@@ -110,7 +113,7 @@ async function seedRun(rowsByProvider: Array<{ provider: Provider; rows: WireRow
         providerKey: provider.key,
         contentHash,
         body,
-        fetchedAt: new Date(),
+        fetchedAt: NOW,
       },
     });
     await prisma.providerRun.create({
@@ -215,7 +218,7 @@ describe("replayRun", () => {
 
     // Both providers' own fetch() also throws (see makeProvider), so there is
     // no route to the network that a replay could take quietly.
-    const result = await replayRun(scanRunId);
+    const result = await replayRun(scanRunId, { now: NOW });
 
     expect(fetchCalls).toBe(0);
     expect(result.scanRunId).toBe(scanRunId);
@@ -252,9 +255,9 @@ describe("replayRun", () => {
   it("converges: replaying three times leaves the same state as replaying once", async () => {
     const afterOne = await snapshot();
 
-    await replayRun(scanRunId);
-    await replayRun(scanRunId);
-    await replayRun(scanRunId);
+    await replayRun(scanRunId, { now: NOW });
+    await replayRun(scanRunId, { now: NOW });
+    await replayRun(scanRunId, { now: NOW });
 
     const afterFour = await snapshot();
     expect(afterFour).toEqual(afterOne);
@@ -264,7 +267,7 @@ describe("replayRun", () => {
     const before = await prisma.sourceClaim.count({
       where: { releaseEvent: { productSet: { tcgProfileInstallId: installId } } },
     });
-    await replayRun(scanRunId);
+    await replayRun(scanRunId, { now: NOW });
     const after = await prisma.sourceClaim.count({
       where: { releaseEvent: { productSet: { tcgProfileInstallId: installId } } },
     });
@@ -272,13 +275,13 @@ describe("replayRun", () => {
   });
 
   it("does not create duplicate ProductSets across replays", async () => {
-    await replayRun(scanRunId);
+    await replayRun(scanRunId, { now: NOW });
     const sets = await prisma.productSet.findMany({ where: { tcgProfileInstallId: installId } });
     expect(sets).toHaveLength(2);
   });
 
   it("writes a run diff describing what it did, overwriting rather than duplicating it", async () => {
-    await replayRun(scanRunId);
+    await replayRun(scanRunId, { now: NOW });
     const diffs = await prisma.runDiff.findMany({ where: { scanRunId } });
     expect(diffs).toHaveLength(1);
     const changes = diffs[0].changes as unknown as Array<{ action: string; rule: string }>;
@@ -288,7 +291,7 @@ describe("replayRun", () => {
   });
 
   it("can be narrowed to a subset of providers without touching the others' claims", async () => {
-    const result = await replayRun(scanRunId, { providers: [officialProvider.key] });
+    const result = await replayRun(scanRunId, { providers: [officialProvider.key], now: NOW });
     expect(result.totals.candidates).toBe(2);
     // The retailer's claims from earlier replays are still on record -- a
     // narrowed replay re-derives part of the run, it does not erase the rest.
@@ -299,12 +302,12 @@ describe("replayRun", () => {
   });
 
   it("rejects an unknown run id rather than silently doing nothing", async () => {
-    await expect(replayRun("no-such-run")).rejects.toThrow(/No such run/);
+    await expect(replayRun("no-such-run", { now: NOW })).rejects.toThrow(/No such run/);
   });
 
   it("releases the job lock, so a second replay can follow immediately", async () => {
-    await replayRun(scanRunId);
-    await expect(replayRun(scanRunId)).resolves.toBeTruthy();
+    await replayRun(scanRunId, { now: NOW });
+    await expect(replayRun(scanRunId, { now: NOW })).resolves.toBeTruthy();
     const locks = await prisma.jobLock.findMany({ where: { scopeKey: installId } });
     expect(locks).toHaveLength(0);
   });

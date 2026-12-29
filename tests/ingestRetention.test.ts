@@ -251,7 +251,7 @@ describe("a purged past event is not re-created by the next run", () => {
     });
     await prisma.eventFollow.create({ data: { userId, releaseEventId: event.id } });
 
-    const result = await runRetentionCleanupPass({ installIds: [installId] });
+    const result = await runRetentionCleanupPass({ installIds: [installId], now: NOW });
 
     expect(result.eventsDeleted).toBe(1);
     expect(await prisma.releaseEvent.findUnique({ where: { id: event.id } })).toBeNull();
@@ -286,7 +286,7 @@ describe("a purged past event is not re-created by the next run", () => {
       },
     });
 
-    const result = await runRetentionCleanupPass({ installIds: [installId] });
+    const result = await runRetentionCleanupPass({ installIds: [installId], now: NOW });
 
     expect(result.eventsDeleted).toBe(0);
     expect(await prisma.releaseEvent.findUnique({ where: { id: event.id } })).not.toBeNull();

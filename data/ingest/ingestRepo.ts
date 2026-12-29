@@ -110,8 +110,9 @@ export async function deleteOldEvents(
   installIds?: string[],
   olderThanDays = 30,
   excludeEventIds?: string[],
+  now: Date = new Date(),
 ): Promise<number> {
-  const cutoff = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000);
+  const cutoff = new Date(now.getTime() - olderThanDays * 24 * 60 * 60 * 1000);
   const result = await prisma.releaseEvent.deleteMany({
     where: {
       ...(installIds ? { productSet: { tcgProfileInstallId: { in: installIds } } } : {}),
