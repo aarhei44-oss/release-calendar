@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/prisma";
 import { runNewsFetch, startNewsFetch, NEWS_RETENTION_DAYS, NEWS_RUN_COOLDOWN_MS } from "@/lib/news/fetchFeeds";
+import { decodeValidators, USER_AGENT } from "@/lib/ingest/fetch";
 
 /**
  * lib/news/fetchFeeds.ts's policy: conditional requests, per-source fault
@@ -121,6 +122,70 @@ describe("runNewsFetch: fetching and storing", () => {
     const updated = await prisma.newsFeedSource.findUniqueOrThrow({ where: { id: source.id } });
     expect(updated.lastEtag).toBe('"cached"');
     expect(updated.lastError).toBeNull();
+  });
+
+  it("identifies itself with the shared User-Agent and asks for a feed", async () => {
+    const source = await createSource();
+    const fetchImpl = vi.fn<FetchMock>(async () => response(304));
+
+    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+
+    const headers = fetchImpl.mock.calls.find((call) => call[0] === source.feedUrl)?.[1]?.headers as Record<string, string>;
+    expect(headers["User-Agent"]).toBe(USER_AGENT);
+    expect(headers.Accept).toContain("application/rss+xml");
+    // First fetch: nothing stored, so no conditional headers.
+    expect(headers["If-None-Match"]).toBeUndefined();
+    expect(headers["If-Modified-Since"]).toBeUndefined();
+  });
+
+  it("stores Last-Modified from a feed that sends no ETag, and sends it back as If-Modified-Since", async () => {
+    const source = await createSource();
+    const lastModified = "Thu, 17 Sep 2026 12:00:00 GMT";
+    const body = rssFeed([{ title: "Forum post", link: `${source.feedUrl}/post`, pubDate: lastModified }]);
+    const fetchImpl = vi.fn<FetchMock>(async (_url, init) => {
+      const sent = init?.headers as Record<string, string>;
+      return sent["If-Modified-Since"] === lastModified ? response(304) : response(200, body, { "last-modified": lastModified });
+    });
+
+    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+    const stored = (await prisma.newsFeedSource.findUniqueOrThrow({ where: { id: source.id } })).lastEtag;
+    expect(decodeValidators(stored)).toEqual({ etag: null, lastModified });
+
+    pastCooldown();
+    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+    const calls = fetchImpl.mock.calls.filter((call) => call[0] === source.feedUrl);
+    expect(calls).toHaveLength(2);
+    const second = calls[1][1]?.headers as Record<string, string>;
+    expect(second["If-Modified-Since"]).toBe(lastModified);
+    expect(second["If-None-Match"]).toBeUndefined();
+
+    // The 304 kept both the stored validators and the items.
+    const after = await prisma.newsFeedSource.findUniqueOrThrow({ where: { id: source.id } });
+    expect(after.lastEtag).toBe(stored);
+    expect(after.lastError).toBeNull();
+    expect(await prisma.newsItem.count({ where: { sourceId: source.id } })).toBe(1);
+  });
+
+  it("sends both validators when a feed sent both", async () => {
+    const source = await createSource();
+    const fetchImpl = vi.fn<FetchMock>(async () =>
+      response(200, rssFeed([]), { etag: '"v9"', "last-modified": "Thu, 17 Sep 2026 12:00:00 GMT" }),
+    );
+    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+
+    pastCooldown();
+    fetchImpl.mockClear();
+    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+    const headers = fetchImpl.mock.calls.find((call) => call[0] === source.feedUrl)?.[1]?.headers as Record<string, string>;
+    expect(headers["If-None-Match"]).toBe('"v9"');
+    expect(headers["If-Modified-Since"]).toBe("Thu, 17 Sep 2026 12:00:00 GMT");
+  });
+
+  it("clears stored validators when a 200 comes back with neither header", async () => {
+    const source = await createSource({ lastEtag: '"stale"' });
+    const fetchImpl = vi.fn<FetchMock>(async () => response(200, rssFeed([])));
+    await runNewsFetch({ fetch: fetchImpl as unknown as typeof globalThis.fetch });
+    expect((await prisma.newsFeedSource.findUniqueOrThrow({ where: { id: source.id } })).lastEtag).toBeNull();
   });
 
   it("isolates one source's failure from another's success", async () => {

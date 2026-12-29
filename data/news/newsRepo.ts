@@ -6,16 +6,17 @@ export async function listEnabledSources() {
 
 export async function recordFetchOutcome(
   sourceId: string,
-  outcome: { etag?: string | null; error?: string | null },
+  /** `validators` is lib/ingest/fetch.ts's encodeValidators() output (ETag and/or Last-Modified). */
+  outcome: { validators?: string | null; error?: string | null },
 ) {
   return prisma.newsFeedSource.update({
     where: { id: sourceId },
     data: {
       lastFetchedAt: new Date(),
       // undefined leaves the stored value alone (e.g. a 304 Not Modified
-      // response carries no new etag to overwrite the one already stored);
-      // null explicitly clears it (a successful 200 fetch with no etag header).
-      lastEtag: outcome.etag === undefined ? undefined : outcome.etag,
+      // response carries no new validators to overwrite the ones stored);
+      // null explicitly clears it (a successful 200 fetch with neither header).
+      lastEtag: outcome.validators === undefined ? undefined : outcome.validators,
       lastError: outcome.error ?? null,
     },
   });

@@ -783,6 +783,10 @@ model NewsFeedSource {
   tcgProfileInstallId String?
   enabled             Boolean        @default(true)
   lastFetchedAt       DateTime?
+  // Despite the name, both conditional-GET validators: lib/ingest/fetch.ts's
+  // encodeValidators() output -- a bare ETag string, or JSON {etag,
+  // lastModified} when Last-Modified is present (same encoding ingest's
+  // ProviderEtag uses, chosen over a migration).
   lastEtag            String?
   lastError           String?
   createdAt           DateTime       @default(now())

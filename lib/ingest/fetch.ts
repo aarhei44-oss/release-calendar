@@ -89,6 +89,20 @@ export function decodeValidators(stored: string | null | undefined): Validators 
   }
 }
 
+/**
+ * The identifying + conditional-request headers every outbound fetch sends:
+ * USER_AGENT, plus If-None-Match / If-Modified-Since for whichever validators
+ * are held. Shared by fetchConditional below and lib/news/fetchFeeds.ts, which
+ * keeps its own single-request policy (one 30s deadline, no retry) but must not
+ * grow a second copy of this.
+ */
+export function conditionalHeaders(validators?: Validators): Record<string, string> {
+  const headers: Record<string, string> = { "User-Agent": USER_AGENT };
+  if (validators?.etag) headers["If-None-Match"] = validators.etag;
+  if (validators?.lastModified) headers["If-Modified-Since"] = validators.lastModified;
+  return headers;
+}
+
 // ---------------------------------------------------------------------------
 // Per-host request gate
 // ---------------------------------------------------------------------------
@@ -169,11 +183,9 @@ export type ConditionalRequest = {
 export async function fetchConditional(request: ConditionalRequest): Promise<ConditionalResult> {
   const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const headers: Record<string, string> = {
-    "User-Agent": USER_AGENT,
+    ...conditionalHeaders(request.validators),
     Accept: request.accept ?? "application/json",
   };
-  if (request.validators?.etag) headers["If-None-Match"] = request.validators.etag;
-  if (request.validators?.lastModified) headers["If-Modified-Since"] = request.validators.lastModified;
 
   return withHostGate(request.url, async () => {
     let lastError: unknown = null;

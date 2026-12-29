@@ -1,6 +1,10 @@
 import Parser from "rss-parser";
 import * as newsRepo from "@/data/news/newsRepo";
 import type { NewsItemInput } from "@/data/news/newsRepo";
+import { conditionalHeaders, decodeValidators, encodeValidators } from "@/lib/ingest/fetch";
+
+// RSS/Atom first; some hosts serve feeds as plain XML or text.
+const FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5";
 
 // Longer, looser than ingest's 30-day hard-delete of past-due release events
 // (see lib/ingest/retention.ts) -- a news archive isn't a wrong ship date, so
@@ -28,8 +32,8 @@ export const NEWS_SOURCE_TIMEOUT_MS = 30_000;
  * The in-flight guard alone only serializes runs: a caller stuck in a loop
  * (a mistyped crontab, a retrying script, a leaked token) would still get
  * back-to-back passes, each hitting every source's host. Conditional GET does
- * not soften that everywhere -- only sources that hand out an ETag get a 304,
- * and forum RSS (XenForo) typically does not -- so without this, one
+ * not soften that everywhere -- only sources that hand out an ETag or a
+ * Last-Modified can answer 304, and not every feed host does -- so without this, one
  * misbehaving trusted caller could get the droplet's IP rate-limited or
  * blocked by feed hosts that took real effort to find. Cron runs every 6h, so
  * this never touches normal operation. The host cron calls 127.0.0.1:3000
@@ -65,8 +69,10 @@ async function fetchOneSource(
   timeoutMs: number,
 ): Promise<void> {
   try {
-    const headers: Record<string, string> = {};
-    if (source.lastEtag) headers["If-None-Match"] = source.lastEtag;
+    // UA + If-None-Match / If-Modified-Since, built by the same helper ingest
+    // uses. lastEtag holds encodeValidators() output, which decodes a bare
+    // ETag written before Last-Modified was stored, too.
+    const headers = { ...conditionalHeaders(decodeValidators(source.lastEtag)), Accept: FEED_ACCEPT };
 
     // One signal for the request *and* the body read below: aborting it
     // aborts response.text() too, so a slow-trickling body is covered.
@@ -100,7 +106,14 @@ async function fetchOneSource(
       }));
 
     await newsRepo.upsertItems(source.id, items);
-    await newsRepo.recordFetchOutcome(source.id, { etag: response.headers.get("etag") });
+    // Both validators: forum RSS (XenForo) typically sends Last-Modified but no
+    // ETag, and without it every pass re-downloads the whole feed.
+    await newsRepo.recordFetchOutcome(source.id, {
+      validators: encodeValidators({
+        etag: response.headers.get("etag"),
+        lastModified: response.headers.get("last-modified"),
+      }),
+    });
   } catch (error) {
     const timedOut = error instanceof Error && error.name === "TimeoutError";
     await newsRepo.recordFetchOutcome(source.id, {
