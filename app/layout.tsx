@@ -4,6 +4,7 @@ import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { Providers } from "./providers";
 import { SiteHeader } from "@/components/SiteHeader";
+import { PageViewBeacon } from "@/components/PageViewBeacon";
 import { SITE_URL } from "@/lib/siteUrl";
 import { serializeJsonLd } from "@/lib/jsonLd";
 
@@ -85,6 +86,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           dangerouslySetInnerHTML={{ __html: serializeJsonLd(WEBSITE_JSON_LD) }}
         />
         <Providers>
+          <PageViewBeacon />
           <SiteHeader />
           <main className="min-h-0 flex-1 overflow-y-auto">
             {children}

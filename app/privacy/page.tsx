@@ -77,6 +77,15 @@ export default function PrivacyPolicyPage() {
           subscription status, and current billing-period end date.
         </p>
         <p>
+          <strong className="text-gray-800 dark:text-gray-200">Site traffic.</strong> We count page views to
+          understand how the site is used. Each view records the page, the referring website&apos;s name, a
+          device type (phone, tablet, or desktop), and a visitor identifier that is a one-way hash of your IP
+          address and browser details, changed every day so it cannot be used to recognize you across days. We
+          do not store your IP address or browser details themselves, and use no cookie for this. These records
+          are deleted after 90 days. We skip this counting if your browser sends Do Not Track or Global Privacy
+          Control.
+        </p>
+        <p>
           <strong className="text-gray-800 dark:text-gray-200">Cookies.</strong> An authentication cookie keeps
           you signed in. If you are shown ads (see &quot;Advertising&quot; below), Google may set advertising
           cookies.

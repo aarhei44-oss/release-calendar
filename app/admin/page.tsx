@@ -6,12 +6,13 @@ import {
   getLastScheduledRun,
   listReviewQueue,
   listNewsSourceHealth,
+  getTrafficReport,
 } from "./actions";
 import { PROVIDER_STALE_HOURS, SCHEDULED_RUN_STALE_HOURS } from "@/data/admin/adminRepo";
 import { AdminTabs } from "./AdminTabs";
 
 export default async function AdminPage() {
-  const [packages, users, ingestRuns, providerHealth, lastScheduledRun, reviewQueue, newsSourceHealth] =
+  const [packages, users, ingestRuns, providerHealth, lastScheduledRun, reviewQueue, newsSourceHealth, traffic] =
     await Promise.all([
       listPackagesWithInstalls(),
       listUsers(),
@@ -24,6 +25,7 @@ export default async function AdminPage() {
       getLastScheduledRun(),
       listReviewQueue(),
       listNewsSourceHealth(),
+      getTrafficReport(30),
     ]);
 
   return (
@@ -37,6 +39,7 @@ export default async function AdminPage() {
       scheduledRunStaleHours={SCHEDULED_RUN_STALE_HOURS}
       reviewQueue={reviewQueue}
       newsSourceHealth={newsSourceHealth}
+      traffic={traffic}
     />
   );
 }

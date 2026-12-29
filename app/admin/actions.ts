@@ -7,6 +7,7 @@ import { withActionLogging } from "@/lib/logger";
 import { requestAccountDeletion } from "@/lib/accountRemoval";
 import { banAccount, unbanAccount } from "@/lib/accountModeration";
 import { cancelUserRemoval } from "@/data/profile/profileRepo";
+import { getTrafficReport as getPageViewReport, PAGE_VIEW_RETENTION_DAYS } from "@/lib/analytics/pageViews";
 
 const idSchema = z.string().min(1);
 const userRoleSchema = z.enum(["USER", "ADMIN"]);
@@ -29,6 +30,13 @@ export async function enableAndSeedInstall(installId: string) {
   return withActionLogging("admin.enableAndSeedInstall", async () => {
     await requireAdmin();
     return adminRepo.enableAndSeedInstall(idSchema.parse(installId));
+  });
+}
+
+export async function getTrafficReport(days: number) {
+  return withActionLogging("admin.getTrafficReport", async () => {
+    await requireAdmin();
+    return getPageViewReport(z.number().int().min(1).max(PAGE_VIEW_RETENTION_DAYS).parse(days));
   });
 }
 

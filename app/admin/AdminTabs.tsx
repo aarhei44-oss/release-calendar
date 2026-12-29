@@ -5,6 +5,7 @@ import { ProfilesTab } from "./ProfilesTab";
 import { UsersTab } from "./UsersTab";
 import { SystemTab } from "./SystemTab";
 import { ReviewTab } from "./ReviewTab";
+import { TrafficTab } from "./TrafficTab";
 import type {
   listPackagesWithInstalls,
   listUsers,
@@ -13,9 +14,10 @@ import type {
   getLastScheduledRun,
   listReviewQueue,
   listNewsSourceHealth,
+  getTrafficReport,
 } from "./actions";
 
-type AdminTab = "profiles" | "users" | "system" | "review";
+type AdminTab = "profiles" | "users" | "system" | "review" | "traffic";
 
 /** Split out of the component body so the Date.now() read isn't an inline impure call during render -- see SystemTab.tsx's hoursSince for the same pattern. */
 function isCronStale(
@@ -32,6 +34,7 @@ const TABS: { value: AdminTab; label: string }[] = [
   { value: "users", label: "Users" },
   { value: "system", label: "System" },
   { value: "review", label: "Review" },
+  { value: "traffic", label: "Traffic" },
 ];
 
 type Props = {
@@ -44,6 +47,7 @@ type Props = {
   scheduledRunStaleHours: number;
   reviewQueue: Awaited<ReturnType<typeof listReviewQueue>>;
   newsSourceHealth: Awaited<ReturnType<typeof listNewsSourceHealth>>;
+  traffic: Awaited<ReturnType<typeof getTrafficReport>>;
 };
 
 export function AdminTabs({
@@ -56,6 +60,7 @@ export function AdminTabs({
   scheduledRunStaleHours,
   reviewQueue,
   newsSourceHealth,
+  traffic,
 }: Props) {
   const [active, setActive] = useState<AdminTab>("profiles");
 
@@ -193,6 +198,16 @@ export function AdminTabs({
           tabIndex={0}
         >
           <ReviewTab reviewQueue={reviewQueue} />
+        </div>
+      )}
+      {active === "traffic" && (
+        <div
+          id="admin-tabpanel-traffic"
+          role="tabpanel"
+          aria-labelledby="admin-tab-traffic"
+          tabIndex={0}
+        >
+          <TrafficTab initialReport={traffic} />
         </div>
       )}
     </div>

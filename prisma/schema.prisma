@@ -808,3 +808,23 @@ model NewsItem {
   @@index([sourceId, publishedAt])
   @@index([archivedAt])
 }
+
+/// One row per page view, written by the first-party beacon (app/api/track).
+/// Deliberately holds no IP, user agent, or user id: visitorHash is a salted
+/// hash that rotates every day, so it can count distinct visitors within a day
+/// but cannot follow anyone across days. Rows are pruned after
+/// PAGE_VIEW_RETENTION_DAYS (lib/analytics/pageViews.ts).
+model PageView {
+  id           String   @id @default(cuid())
+  createdAt    DateTime @default(now())
+  /// Report day (YYYY-MM-DD, America/Los_Angeles), stored so daily rollups are a plain GROUP BY.
+  day          String
+  path         String
+  referrerHost String?
+  visitorHash  String
+  device       String
+  signedIn     Boolean  @default(false)
+
+  @@index([day])
+  @@index([createdAt])
+}
