@@ -12,12 +12,20 @@ export type CalendarFilters = {
   dateTypes?: DateType[];
 };
 
+/**
+ * The only package fields any caller reads. Everything from these queries can
+ * reach a client (server-action return values, RSC props), so the package's
+ * config columns (discoveryConfig, sourceConfigs, imageSourceConfig), version
+ * and timestamps are never selected -- whatever those rows hold, it can't leak.
+ */
+export const publicPackageSelect = { id: true, slug: true, name: true } satisfies Prisma.TcgProfilePackageSelect;
+
 const eventWithRelations = {
   include: {
     productSet: {
       include: {
         install: {
-          include: { package: true },
+          include: { package: { select: publicPackageSelect } },
         },
       },
     },
@@ -291,7 +299,7 @@ export async function getProductSetByGameAndSlug(gameSlug: string, setSlug: stri
       install: { enabled: true, package: { slug: gameSlug } },
     },
     include: {
-      install: { include: { package: true } },
+      install: { include: { package: { select: publicPackageSelect } } },
       releaseEvents: {
         where: { archivedAt: null },
         orderBy: [{ dateExact: "asc" }, { dateStart: "asc" }, { windowStart: "asc" }],
@@ -307,7 +315,7 @@ export async function getEventDetail(eventId: string) {
     include: {
       productSet: {
         include: {
-          install: { include: { package: true } },
+          install: { include: { package: { select: publicPackageSelect } } },
         },
       },
       sourceClaims: {

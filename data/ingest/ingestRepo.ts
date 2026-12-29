@@ -91,7 +91,12 @@ export async function releaseJobLock(jobName: string, scopeKey: string) {
   await prisma.jobLock.deleteMany({ where: { jobName, scopeKey } });
 }
 
-/** Enabled installs in scope for a scan, with the package config providers read discoveryConfig from. */
+/**
+ * Enabled installs in scope for a scan, with their package (the orchestrator
+ * reads package.slug to pick providers). Server-only, never sent to a client.
+ * The package's discoveryConfig/sourceConfigs are v1 leftovers nothing reads
+ * any more -- v2 providers are registered in code (lib/ingest/providers).
+ */
 export async function getInstallsForScan(scopeType: ScanScopeType, scopeId?: string) {
   return prisma.tcgProfileInstall.findMany({
     where: {

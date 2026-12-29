@@ -1,5 +1,10 @@
 import { prisma } from "@/lib/prisma";
-import { getFilteredEvents, getRecentlyUpdatedEvents, type CalendarEvent } from "@/data/calendar/calendarRepo";
+import {
+  getFilteredEvents,
+  getRecentlyUpdatedEvents,
+  publicPackageSelect,
+  type CalendarEvent,
+} from "@/data/calendar/calendarRepo";
 import { getDismissedEventIds } from "@/data/events/eventPersonalizationRepo";
 
 export async function subscribe(userId: string, installId: string) {
@@ -19,7 +24,7 @@ export async function unsubscribe(userId: string, installId: string) {
 export async function listSubscriptions(userId: string) {
   return prisma.subscription.findMany({
     where: { userId },
-    include: { install: { include: { package: true } } },
+    include: { install: { include: { package: { select: publicPackageSelect } } } },
   });
 }
 
