@@ -7,6 +7,7 @@ import { AdsenseAutoAds } from "@/components/AdsenseAutoAds";
 import { isCheckoutOpen, isManagedPaymentsEnabled } from "@/lib/stripe";
 import { PREMIUM_ANNUAL_CENTS, PREMIUM_MONTHLY_CENTS, annualSavings, formatUsd } from "@/lib/premiumPricing";
 import { SUPPORT_EMAIL } from "@/lib/siteConfig";
+import { getBillingState } from "@/data/billing/billingRepo";
 import { createCheckoutSession, createPortalSession } from "./actions";
 
 const MONTHLY = formatUsd(PREMIUM_MONTHLY_CENTS);
@@ -150,6 +151,71 @@ function BillingRateLimitedBanner() {
   );
 }
 
+function ManageSubscriptionButton() {
+  return (
+    <form action={createPortalSession}>
+      <button
+        type="submit"
+        className="rounded-md bg-gray-900 px-5 py-2.5 text-sm font-medium text-white dark:bg-gray-100 dark:text-gray-900"
+      >
+        Manage subscription
+      </button>
+    </form>
+  );
+}
+
+// Landing banner for a checkout refused because the account already has a
+// live Stripe subscription (see createCheckoutSession). Carries its own
+// Manage button: a past_due subscriber isn't Premium, so the panel below
+// wouldn't otherwise offer one.
+function AlreadySubscribedBanner({ hasStripeCustomer }: { hasStripeCustomer: boolean }) {
+  return (
+    <div
+      role="status"
+      className="flex flex-col items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
+    >
+      <span>
+        <strong>You already have a subscription.</strong> We didn&rsquo;t start a second one, so you won&rsquo;t be
+        charged twice. Use Manage subscription to update your payment method or change your plan.
+      </span>
+      {hasStripeCustomer && <ManageSubscriptionButton />}
+    </div>
+  );
+}
+
+// The checkout buttons (or the coming-soon banner while the launch switch is
+// off), shared by free users and admin-override users with no subscription.
+function SubscribeOptions({ checkoutOpen, savings }: { checkoutOpen: boolean; savings: ReturnType<typeof annualSavings> }) {
+  if (!checkoutOpen) return <ComingSoonBanner />;
+  return (
+    <>
+      <p className="max-w-md text-sm text-gray-600 dark:text-gray-400">
+        Choose monthly or annual billing &mdash; annual saves {formatUsd(savings.cents)} ({savings.percent}%) over
+        twelve monthly payments.
+      </p>
+      <div className="flex flex-wrap justify-center gap-3">
+        <form action={createCheckoutSession.bind(null, "monthly")}>
+          <button
+            type="submit"
+            className="rounded-md bg-gray-900 px-5 py-2.5 text-sm font-medium text-white dark:bg-gray-100 dark:text-gray-900"
+          >
+            Subscribe monthly &mdash; {MONTHLY}/mo
+          </button>
+        </form>
+        <form action={createCheckoutSession.bind(null, "annual")}>
+          <button
+            type="submit"
+            className="rounded-md border border-gray-900 px-5 py-2.5 text-sm font-medium text-gray-900 dark:border-gray-100 dark:text-gray-100"
+          >
+            Subscribe annually &mdash; {ANNUAL}/yr
+          </button>
+        </form>
+      </div>
+      <RenewalNotice />
+    </>
+  );
+}
+
 export default async function PremiumPage({
   searchParams,
 }: {
@@ -160,6 +226,11 @@ export default async function PremiumPage({
   const checkoutOpen = isCheckoutOpen();
   const managedPayments = isManagedPaymentsEnabled();
   const savings = annualSavings();
+  const billingState = session?.user ? await getBillingState(session.user.id) : null;
+  // An admin-granted Premium with nothing being charged: offer checkout so the
+  // user can move onto a paid plan (completing it clears the override).
+  const overrideWithoutSubscription =
+    !!session?.user?.isPremium && !!billingState?.premiumOverride && !billingState.hasLiveSubscription;
 
   return (
     <div className="mx-auto flex max-w-4xl flex-col gap-10 px-4 py-16">
@@ -168,6 +239,9 @@ export default async function PremiumPage({
         <CheckoutResultBanner result={checkout} isPremium={!!session.user.isPremium} />
       )}
       {session?.user && billing === "rate-limited" && <BillingRateLimitedBanner />}
+      {session?.user && billing === "already-subscribed" && (
+        <AlreadySubscribedBanner hasStripeCustomer={!!session.user.stripeCustomerId} />
+      )}
       <section className="flex flex-col items-center gap-3 text-center">
         <h1 className="text-3xl font-bold sm:text-4xl">Free vs. Premium</h1>
         <p className="max-w-xl text-gray-600 dark:text-gray-400">
@@ -219,59 +293,45 @@ export default async function PremiumPage({
         {session?.user?.isPremium ? (
           <>
             <h2 className="text-lg font-semibold">You&apos;re on Premium</h2>
-            <p className="max-w-md text-sm text-gray-600 dark:text-gray-400">
-              {session.user.premiumCurrentPeriodEnd
-                ? `Renews ${new Date(session.user.premiumCurrentPeriodEnd).toLocaleDateString()}.`
-                : "Manage your plan, payment method, or cancel anytime."}
-            </p>
-            {session.user.stripeCustomerId ? (
-              <form action={createPortalSession}>
-                <button
-                  type="submit"
-                  className="rounded-md bg-gray-900 px-5 py-2.5 text-sm font-medium text-white dark:bg-gray-100 dark:text-gray-900"
-                >
-                  Manage subscription
-                </button>
-              </form>
+            {overrideWithoutSubscription ? (
+              <p className="max-w-md text-sm text-gray-600 dark:text-gray-400">
+                Your Premium access was granted by Release Watcher, with no subscription attached. You can also
+                subscribe below to keep Premium on a paid plan.
+              </p>
             ) : (
-              <p className="max-w-md text-sm text-gray-500 dark:text-gray-500">
-                Your Premium access doesn&apos;t have a Stripe subscription attached to it -- contact support if you
-                need to manage billing.
+              <p className="max-w-md text-sm text-gray-600 dark:text-gray-400">
+                {session.user.premiumCurrentPeriodEnd
+                  ? `Renews ${new Date(session.user.premiumCurrentPeriodEnd).toLocaleDateString()}.`
+                  : "Manage your plan, payment method, or cancel anytime."}
               </p>
             )}
+            {session.user.stripeCustomerId ? (
+              <ManageSubscriptionButton />
+            ) : (
+              !overrideWithoutSubscription && (
+                <p className="max-w-md text-sm text-gray-500 dark:text-gray-500">
+                  Your Premium access doesn&apos;t have a Stripe subscription attached to it -- contact support if you
+                  need to manage billing.
+                </p>
+              )
+            )}
+            {overrideWithoutSubscription && <SubscribeOptions checkoutOpen={checkoutOpen} savings={savings} />}
+          </>
+        ) : session?.user && billingState?.hasLiveSubscription ? (
+          // Not Premium but Stripe still has a subscription (past_due, unpaid,
+          // incomplete): fix that one rather than start a second.
+          <>
+            <h2 className="text-lg font-semibold">Your subscription needs attention</h2>
+            <p className="max-w-md text-sm text-gray-600 dark:text-gray-400">
+              Your subscription isn&rsquo;t active right now, usually because a payment didn&rsquo;t go through. Open
+              Manage subscription to fix it and turn Premium back on.
+            </p>
+            {session.user.stripeCustomerId && <ManageSubscriptionButton />}
           </>
         ) : session?.user ? (
           <>
             <h2 className="text-lg font-semibold">Go Premium</h2>
-            {checkoutOpen ? (
-              <>
-                <p className="max-w-md text-sm text-gray-600 dark:text-gray-400">
-                  Choose monthly or annual billing &mdash; annual saves {formatUsd(savings.cents)} ({savings.percent}%)
-                  over twelve monthly payments.
-                </p>
-                <div className="flex flex-wrap justify-center gap-3">
-                  <form action={createCheckoutSession.bind(null, "monthly")}>
-                    <button
-                      type="submit"
-                      className="rounded-md bg-gray-900 px-5 py-2.5 text-sm font-medium text-white dark:bg-gray-100 dark:text-gray-900"
-                    >
-                      Subscribe monthly &mdash; {MONTHLY}/mo
-                    </button>
-                  </form>
-                  <form action={createCheckoutSession.bind(null, "annual")}>
-                    <button
-                      type="submit"
-                      className="rounded-md border border-gray-900 px-5 py-2.5 text-sm font-medium text-gray-900 dark:border-gray-100 dark:text-gray-100"
-                    >
-                      Subscribe annually &mdash; {ANNUAL}/yr
-                    </button>
-                  </form>
-                </div>
-                <RenewalNotice />
-              </>
-            ) : (
-              <ComingSoonBanner />
-            )}
+            <SubscribeOptions checkoutOpen={checkoutOpen} savings={savings} />
           </>
         ) : checkoutOpen ? (
           <>

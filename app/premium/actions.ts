@@ -6,6 +6,15 @@ import { requireUser } from "@/lib/authGuards";
 import { getStripeClient, isCheckoutOpen, isManagedPaymentsEnabled, priceIdForPlan, type PremiumPlan } from "@/lib/stripe";
 import { withActionLogging } from "@/lib/logger";
 import { createRateLimiter, RateLimitError } from "@/lib/rateLimit";
+import { getBillingState } from "@/data/billing/billingRepo";
+
+// Module-private: "use server" files may only export async functions.
+class AlreadySubscribedError extends Error {
+  constructor() {
+    super("This account already has a live Stripe subscription.");
+    this.name = "AlreadySubscribedError";
+  }
+}
 
 const planSchema = z.enum(["monthly", "annual"]);
 
@@ -49,6 +58,7 @@ async function runBillingAction(action: string, fn: () => Promise<string>): Prom
     url = await withActionLogging(action, fn);
   } catch (error) {
     if (error instanceof RateLimitError) redirect("/premium?billing=rate-limited");
+    if (error instanceof AlreadySubscribedError) redirect("/premium?billing=already-subscribed");
     throw error;
   }
   redirect(url);
@@ -73,6 +83,16 @@ export async function createCheckoutSession(plan: PremiumPlan) {
     const priceId = priceIdForPlan(parsedPlan);
     if (!priceId) {
       throw new Error(`Checkout isn't configured yet -- no Stripe price set for the ${parsedPlan} plan.`);
+    }
+
+    // A second checkout would create a second subscription and double-bill.
+    // Checked against live Stripe state, not isPremium: an admin-override user
+    // with nothing to charge may pay (the webhook's clearOverride then hands
+    // control back to billing), while a past_due/unpaid subscriber is not
+    // Premium but must fix the existing subscription instead. Before the rate
+    // limit, like the other guards that never reach Stripe.
+    if ((await getBillingState(user.id)).hasLiveSubscription) {
+      throw new AlreadySubscribedError();
     }
 
     checkBillingRateLimit(user.id);

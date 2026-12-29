@@ -28,6 +28,34 @@ async function hasPremiumOverride(userId: string): Promise<boolean> {
 
 const ACTIVE_STATUSES = new Set(["active", "trialing"]);
 
+// Stripe statuses a subscription never comes back from. Everything else
+// (active, trialing, past_due, unpaid, incomplete, paused) is still a live
+// subscription object that can charge the customer.
+const ENDED_STATUSES = new Set(["canceled", "incomplete_expired"]);
+
+export type BillingState = { premiumOverride: boolean; hasLiveSubscription: boolean };
+
+/**
+ * What /premium and createCheckoutSession need to decide whether a new
+ * checkout is allowed. "Live subscription" is deliberately not isPremium:
+ * a past_due/unpaid subscription has isPremium false but can still charge,
+ * and an admin-override user has isPremium true with nothing to charge.
+ * clearSubscription nulls the id on deletion, so a stored id with a
+ * non-ended (or not-yet-recorded) status means Stripe still has one.
+ */
+export async function getBillingState(userId: string): Promise<BillingState> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { premiumOverride: true, stripeSubscriptionId: true, stripeSubscriptionStatus: true },
+  });
+  if (!user) return { premiumOverride: false, hasLiveSubscription: false };
+  return {
+    premiumOverride: user.premiumOverride,
+    hasLiveSubscription:
+      user.stripeSubscriptionId !== null && !ENDED_STATUSES.has(user.stripeSubscriptionStatus ?? ""),
+  };
+}
+
 /**
  * Called from the Stripe webhook on checkout completion and subscription
  * updates. isPremium is derived here, not passed in, so the webhook is the
