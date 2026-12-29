@@ -24,6 +24,27 @@ describe("checkRateLimit", () => {
     expect(() => checkRateLimit(keyB, { max: 1, windowMs: 60_000 })).not.toThrow();
   });
 
+  it("forgets the least recently used key past its cap instead of growing without bound", () => {
+    const first = `cap-first-${crypto.randomUUID()}`;
+    checkRateLimit(first, { max: 1, windowMs: 60_000 });
+    expect(() => checkRateLimit(first, { max: 1, windowMs: 60_000 })).toThrow(RateLimitError);
+
+    // Flood with distinct keys, as an attacker rotating source addresses would.
+    for (let i = 0; i < 10_001; i++) checkRateLimit(`cap-flood-${i}-${first}`, { max: 1, windowMs: 60_000 });
+
+    // `first` was evicted, so it gets a fresh window -- bounded memory, and fails open for that one key only.
+    expect(() => checkRateLimit(first, { max: 1, windowMs: 60_000 })).not.toThrow();
+  });
+
+  it("keeps a recently used key through a flood", () => {
+    const hot = `cap-hot-${crypto.randomUUID()}`;
+    checkRateLimit(hot, { max: 2, windowMs: 60_000 });
+    for (let i = 0; i < 9_000; i++) checkRateLimit(`cap-a-${i}-${hot}`, { max: 1, windowMs: 60_000 });
+    checkRateLimit(hot, { max: 2, windowMs: 60_000 }); // touched again: now most recent
+    for (let i = 0; i < 9_000; i++) checkRateLimit(`cap-b-${i}-${hot}`, { max: 1, windowMs: 60_000 });
+    expect(() => checkRateLimit(hot, { max: 2, windowMs: 60_000 })).toThrow(RateLimitError);
+  });
+
   describe("once the window has passed", () => {
     beforeEach(() => {
       vi.useFakeTimers();

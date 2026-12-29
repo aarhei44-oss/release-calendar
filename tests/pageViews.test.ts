@@ -115,6 +115,40 @@ describe("tracking beacon and report", () => {
     expect(await prisma.pageView.count()).toBe(1);
   });
 
+  it("rate limits one visitor, whatever X-Forwarded-For they forge", async () => {
+    // The proxy appends the real peer (203.0.113.77) after anything the client sent, so rotating the
+    // forged first entry must not buy a fresh bucket.
+    let limited = 0;
+    for (let i = 0; i < 80; i++) {
+      const res = await beacon({ path: "/" }, { "x-forwarded-for": `10.9.${i}.1, 203.0.113.77` });
+      if (res.status === 429) limited += 1;
+    }
+    expect(limited).toBe(20);
+    expect(await prisma.pageView.count()).toBe(60);
+
+    // A different real peer is unaffected.
+    expect((await beacon({ path: "/" }, { "x-real-ip": "198.51.100.200" })).status).toBe(204);
+    expect(await prisma.pageView.count()).toBe(61);
+  });
+
+  it("refuses an oversized body before parsing it", async () => {
+    const res = await beacon({ path: "/", referrer: "x".repeat(5000) }, { "x-real-ip": "198.51.100.201" });
+    expect(res.status).toBe(413);
+    expect(await prisma.pageView.count()).toBe(0);
+  });
+
+  it("answers 204 and records nothing for malformed JSON", async () => {
+    const res = await POST(
+      new Request("http://localhost/api/track", {
+        method: "POST",
+        headers: { "user-agent": CHROME, "x-real-ip": "198.51.100.202" },
+        body: "{not json",
+      }),
+    );
+    expect(res.status).toBe(204);
+    expect(await prisma.pageView.count()).toBe(0);
+  });
+
   it("restricts the admin report to admins", async () => {
     await expect(getTrafficReportAction(7)).rejects.toThrow();
     mockGetServerSession.mockResolvedValue({ user: { id: "u", role: "USER", active: true } } as never);

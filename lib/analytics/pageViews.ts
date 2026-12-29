@@ -56,7 +56,11 @@ export function referrerHost(raw: unknown, siteHost: string): string | null {
  * differently tomorrow and the table cannot be used to follow anyone over time.
  */
 export function visitorHash(day: string, ip: string, userAgent: string): string {
-  const salt = createHmac("sha256", process.env.NEXTAUTH_SECRET ?? "dev-secret").update(day).digest();
+  const secret = process.env.NEXTAUTH_SECRET;
+  // A public fallback salt would make the hashes reversible by brute force (the IPv4 space is small),
+  // so in production a missing secret means "don't record", not "record weakly".
+  if (!secret && process.env.NODE_ENV === "production") throw new Error("NEXTAUTH_SECRET is not set");
+  const salt = createHmac("sha256", secret ?? "dev-secret").update(day).digest();
   return createHash("sha256").update(salt).update(`${ip}|${userAgent}`).digest("hex").slice(0, 32);
 }
 

@@ -19,7 +19,11 @@ services:
     env_file:
       - .env
     ports:
-      - "3000:3000"
+      # Loopback only. nginx is the sole intended client, and lib/clientIp.ts
+      # trusts the X-Real-IP / X-Forwarded-For nginx sets; published on all
+      # interfaces, anyone who reached :3000 could forge those and bypass
+      # per-IP rate limits.
+      - "127.0.0.1:3000:3000"
     volumes:
       - db-data:/app/data
 
