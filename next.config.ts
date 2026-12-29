@@ -39,6 +39,21 @@ export const SECURITY_HEADERS = [
 ];
 
 const nextConfig: NextConfig = {
+  /**
+   * Don't send `X-Powered-By: Next.js`. It fixes nothing by itself, but it is a
+   * free hint for anyone matching the stack against known CVEs, and nothing
+   * here reads it. The nginx half (`server_tokens off`, which hides the nginx
+   * version in the Server header and on nginx's own error pages) belongs in
+   * the nginx config, not here.
+   *
+   * Deliberately left: the `x-nextjs-*` headers (cache, prerender, stale-time)
+   * and the `rsc, next-router-*` entries in Vary. They name the framework but
+   * not its version. Vary and x-nextjs-stale-time are what the client router
+   * and caches rely on, and the framework is public anyway: every page loads
+   * /_next/static/, and Next's client runtime sets `window.next.version` to
+   * the exact version, which no config option turns off.
+   */
+  poweredByHeader: false,
   async headers() {
     return [{ source: "/:path*", headers: SECURITY_HEADERS }];
   },

@@ -23,6 +23,10 @@ describe("security headers", () => {
     }
   });
 
+  it("does not advertise the framework with X-Powered-By", () => {
+    expect(nextConfig.poweredByHeader).toBe(false);
+  });
+
   it("leaves HSTS to nginx and sends no full CSP that would break AdSense", () => {
     const keys = SECURITY_HEADERS.map((h) => h.key);
     expect(keys).not.toContain("Strict-Transport-Security");
