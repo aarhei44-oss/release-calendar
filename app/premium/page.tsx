@@ -97,7 +97,46 @@ function ComingSoonBanner() {
   );
 }
 
-export default async function PremiumPage() {
+// Landing banner for Stripe's success_url / cancel_url (see actions.ts). The
+// webhook is what actually flips isPremium, so right after paying the session
+// may not show Premium yet -- the banner has to read correctly either way.
+function CheckoutResultBanner({ result, isPremium }: { result: "success" | "cancelled"; isPremium: boolean }) {
+  if (result === "cancelled") {
+    return (
+      <div
+        role="status"
+        className="rounded-md border border-gray-300 bg-gray-50 px-4 py-3 text-sm text-gray-800 dark:border-gray-700 dark:bg-gray-900/60 dark:text-gray-200"
+      >
+        <strong>Checkout cancelled.</strong> You haven&rsquo;t been charged. You can subscribe any time below.
+      </div>
+    );
+  }
+  return (
+    <div
+      role="status"
+      className="flex flex-col gap-1 rounded-md border border-green-300 bg-green-50 px-4 py-3 text-sm text-green-900 dark:border-green-800 dark:bg-green-950/30 dark:text-green-200"
+    >
+      <strong>Thank you &mdash; your subscription is confirmed.</strong>
+      <span>
+        {isPremium
+          ? "Premium is active on your account now."
+          : "Premium will switch on in a moment. If it hasn't after a minute, refresh this page."}{" "}
+        Stripe emails your receipt, and you can cancel any time from Manage subscription below. Questions? Email{" "}
+        <a href={`mailto:${SUPPORT_EMAIL}`} className="underline">
+          {SUPPORT_EMAIL}
+        </a>
+        .
+      </span>
+    </div>
+  );
+}
+
+export default async function PremiumPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ checkout?: string }>;
+}) {
+  const { checkout } = await searchParams;
   const session = await getServerSession(authOptions);
   const checkoutOpen = isCheckoutOpen();
   const managedPayments = isManagedPaymentsEnabled();
@@ -106,6 +145,9 @@ export default async function PremiumPage() {
   return (
     <div className="mx-auto flex max-w-4xl flex-col gap-10 px-4 py-16">
       <AdsenseAutoAds />
+      {session?.user && (checkout === "success" || checkout === "cancelled") && (
+        <CheckoutResultBanner result={checkout} isPremium={!!session.user.isPremium} />
+      )}
       <section className="flex flex-col items-center gap-3 text-center">
         <h1 className="text-3xl font-bold sm:text-4xl">Free vs. Premium</h1>
         <p className="max-w-xl text-gray-600 dark:text-gray-400">
