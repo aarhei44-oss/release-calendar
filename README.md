@@ -107,7 +107,11 @@ job.
 ### Health check
 
 `GET /api/health` returns `{ "status": "ok", "database": "up" }` (200) when
-the app can reach the database, or 503 with an error message otherwise.
+the app can reach the database, or `{ "status": "error", "database": "down" }`
+(503) otherwise. The route is public, so the 503 body never includes the
+underlying error; it is written to the container's stdout log as a JSON line
+with `"action":"health","outcome":"error"` and the message in `error`
+(`docker logs <container> 2>&1 | grep '"action":"health"'`).
 
 ### Backing up the database
 
