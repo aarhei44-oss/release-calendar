@@ -191,6 +191,13 @@ export async function fetchConditional(request: ConditionalRequest): Promise<Con
     let lastError: unknown = null;
 
     for (let attempt = 1; attempt <= 2; attempt++) {
+      // The caller's signal ends the whole call, retry included. Checked here,
+      // not left to the listener below: a listener added to a signal that has
+      // already aborted never fires, so attempt 2 (or a request that waited in
+      // the host gate past its deadline) would otherwise run on a fresh
+      // controller for the full timeoutMs.
+      request.signal?.throwIfAborted();
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const abortOuter = () => controller.abort();
@@ -219,6 +226,9 @@ export async function fetchConditional(request: ConditionalRequest): Promise<Con
         if (!httpError.retryable || attempt === 2) throw httpError;
         lastError = httpError;
       } catch (error) {
+        // Aborted on the caller's behalf: never retried, and surfaced as the
+        // caller's own reason rather than our internal controller's AbortError.
+        if (request.signal?.aborted) throw request.signal.reason;
         if (error instanceof HttpStatusError && !error.retryable) throw error;
         if (attempt === 2) throw error;
         lastError = error;
@@ -227,10 +237,29 @@ export async function fetchConditional(request: ConditionalRequest): Promise<Con
         request.signal?.removeEventListener("abort", abortOuter);
       }
 
-      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      await delay(RETRY_DELAY_MS, request.signal);
     }
 
     throw lastError instanceof Error ? lastError : new Error(`${request.url} failed`);
+  });
+}
+
+/** setTimeout as a promise that rejects with the signal's reason as soon as it aborts. */
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 

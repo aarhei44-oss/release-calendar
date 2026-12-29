@@ -106,6 +106,73 @@ describe("fetchConditional: statuses", () => {
   }, 10_000);
 });
 
+describe("fetchConditional: the caller's abort signal", () => {
+  /** Never answers on its own, only rejects when its signal aborts -- a host that accepts and then stalls. */
+  const hangingFetch: FetchMock = (_url, init) =>
+    new Promise((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted by controller")), { once: true });
+    });
+
+  it("ends the whole call when the caller aborts mid-attempt, with no retry", async () => {
+    const fetchImpl = vi.fn<FetchMock>(hangingFetch);
+    const started = Date.now();
+    const error = await fetchConditional({
+      url: "https://outer-abort.example/one",
+      fetch: fetchImpl as unknown as typeof globalThis.fetch,
+      // Long per-attempt timeout: if the retry ran, the test would take 3s+.
+      timeoutMs: 3_000,
+      signal: AbortSignal.timeout(50),
+    }).catch((e: unknown) => e);
+
+    expect((error as Error).name).toBe("TimeoutError");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  }, 10_000);
+
+  it("stops waiting for the retry as soon as the caller aborts", async () => {
+    const fetchImpl = vi.fn<FetchMock>(async () => response(503));
+    const controller = new AbortController();
+    const reason = new Error("run cancelled");
+    setTimeout(() => controller.abort(reason), 100); // inside the 1s retry delay
+
+    const started = Date.now();
+    await expect(
+      fetchConditional({
+        url: "https://abort-during-delay.example/one",
+        fetch: fetchImpl as unknown as typeof globalThis.fetch,
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(Date.now() - started).toBeLessThan(800);
+  }, 10_000);
+
+  it("never sends a request for an already-aborted signal", async () => {
+    const fetchImpl = vi.fn<FetchMock>(async () => response(200));
+    const reason = new Error("already over");
+    await expect(
+      fetchConditional({
+        url: "https://pre-aborted.example/one",
+        fetch: fetchImpl as unknown as typeof globalThis.fetch,
+        signal: AbortSignal.abort(reason),
+      }),
+    ).rejects.toBe(reason);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("still retries a 5xx normally when a signal is passed but never fires", async () => {
+    let call = 0;
+    const fetchImpl = vi.fn(async () => (++call === 1 ? response(503) : response(200, '{"c":3}')));
+    const result = await fetchConditional({
+      url: "https://signal-idle.example/one",
+      fetch: fetchImpl as unknown as typeof globalThis.fetch,
+      signal: new AbortController().signal,
+    });
+    expect(result).toMatchObject({ kind: "ok", body: '{"c":3}' });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  }, 10_000);
+});
+
 describe("validator encoding", () => {
   it("stores a bare ETag as a bare string", () => {
     expect(encodeValidators({ etag: 'W/"abc"' })).toBe('W/"abc"');
