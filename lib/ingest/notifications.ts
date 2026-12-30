@@ -16,6 +16,10 @@ import type { RunDiffChange } from "./types";
  * only moved a date (or held one) with no status change produces no
  * ScanChange here, same as v1: `kind` has no "date_changed" case, so v1 never
  * notified on those either.
+ *
+ * An event leaving CANCELLED is skipped as well. No cancellation was ever
+ * announced to us, so that is the gate correcting its own old mistake
+ * (gate.ts's repairedStatus), which is not news to a follower.
  */
 export function toScanChanges(
   changes: RunDiffChange[],
@@ -30,6 +34,8 @@ export function toScanChanges(
     let kind: ScanChange["kind"];
     if (change.statusBefore === null) {
       kind = "created";
+    } else if (change.statusBefore === "CANCELLED") {
+      continue;
     } else if (change.statusBefore !== change.statusAfter) {
       kind = change.statusAfter === "RELEASED" ? "released" : "status_changed";
     } else {

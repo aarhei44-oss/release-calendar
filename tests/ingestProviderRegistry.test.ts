@@ -10,8 +10,8 @@ import { ORIGINS, originsAreIndependent, type Origin } from "@/lib/ingest/types"
  * That last part is easy to get wrong in a way no other test would catch.
  * Registering Scryfall and Wikipedia for Magic *looks* like two origins, but if
  * either declared the other as an ancestor, gate rule G2 would silently never
- * fire and every Magic date would quietly fall back to G3's seven-run retailer
- * streak. So this file asserts independence through the same
+ * fire and every Magic date would quietly fall back to G3's seven-day
+ * hold. So this file asserts independence through the same
  * `originsAreIndependent` the gate itself calls, against the same ORIGINS
  * registry, rather than counting provider entries.
  */
@@ -69,6 +69,12 @@ describe("provider registry: registration", () => {
     }
   });
 
+  it("gives every provider a parser version, so a parser fix can be re-read by raising it", () => {
+    for (const provider of PRODUCTION_PROVIDERS) {
+      expect(provider.parserVersion, `provider "${provider.key}"`).toBeGreaterThanOrEqual(1);
+    }
+  });
+
   it("names only real TcgProfilePackage slugs", () => {
     for (const provider of PRODUCTION_PROVIDERS) {
       for (const game of provider.games) {
@@ -114,7 +120,7 @@ describe("provider registry: per-game coverage", () => {
 
   it("gives One Piece, Gundam, Riftbound, Union Arena, Digimon and Magic an OFFICIAL origin, which is what rule G1 needs", () => {
     // One Piece and Gundam were the two single-origin games, publishable only
-    // through G3's seven-run retailer streak. An OFFICIAL claim publishes on
+    // through G3's seven-day hold. An OFFICIAL claim publishes on
     // first sight -- and until the Bandai providers existed, no origin in the
     // registry was OFFICIAL at all, so G1 was a branch of the gate nothing
     // could reach. Riftbound already had two origins, but neither carried a

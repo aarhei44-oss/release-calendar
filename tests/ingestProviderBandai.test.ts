@@ -19,8 +19,8 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  * These three providers are the pipeline's OFFICIAL-tier origins, so they are
  * also the claims that can satisfy gate rule G1 -- one official source
  * publishing a date on its own. Before the first two, One Piece and Gundam had
- * tcgcsv alone and every date had to survive seven consecutive runs of G3's
- * retailer streak first; Union Arena is new to the registry entirely and never
+ * tcgcsv alone and every date had to wait out G3's seven-day
+ * hold first; Union Arena is new to the registry entirely and never
  * had that problem to begin with, launching with tcgcsv (RETAILER) and this
  * provider (OFFICIAL) together.
  *

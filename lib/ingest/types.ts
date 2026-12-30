@@ -280,22 +280,21 @@ export type ResolvedCandidate = Candidate & {
 // ---------------------------------------------------------------------------
 
 /**
- * One origin's standing claim about a single release event, as the gate sees
- * it. Assembled by Apply from stored SourceClaims plus this run's candidates;
- * the gate never queries for it.
+ * One origin's standing claim about a single release event: its last word,
+ * whether it was read this run or on an earlier one (see lib/ingest/claims.ts).
+ * The gate never queries for it.
  */
 export type ClaimRecord = {
   origin: Origin;
   tier: SourceTier;
   date: CandidateDate;
   /**
-   * How many consecutive runs this origin has reported this same date. 1 on
-   * first sight. Consumed by gate rule G3 (a lone retailer date has to hold
-   * still for a while before it is trusted); reset to 0 by Apply whenever the
-   * gate reports the claim as contradicted.
+   * When this origin started saying this same date without interruption. "Held
+   * for N days" is counted from here in calendar days, never in runs, so extra
+   * manual runs or replays cannot speed it up.
    */
-  consecutiveRuns: number;
-  /** Whether this run actually observed the claim -- the input to rule G7. */
+  heldSince: Date;
+  /** Whether this run read the claim, as opposed to it standing from an earlier one. Informational. */
   seenInCurrentRun: boolean;
   lastSeenAt: Date;
   /** Per-claim quality multiplier fed to computeConfidenceAndStatus; defaults to 0.8. */
@@ -307,13 +306,18 @@ export type ClaimRecord = {
 export type PublishedState = {
   date: CandidateDate | null;
   status: ReleaseStatus;
+  /** An admin pinned this date in the past. It stays until the rules reach the same one. */
+  pinned?: boolean;
 };
+
+/** A move of more than 14 days that is waiting to have stood for 3. */
+export type PendingMove = { date: CandidateDate; since: Date };
 
 export type GateRule = "G1" | "G2" | "G3" | "G4" | "G5" | "G6" | "G7" | "G8" | "NONE";
 
 /**
  * Machine-readable "why". Deliberately finer-grained than GateRule: two
- * different situations can both land on HOLD, and the review queue needs to
+ * different situations can both land on HOLD, and an admin reading the run diff needs to
  * tell "nobody has corroborated this yet" apart from "somebody actively
  * disagrees".
  */
@@ -322,21 +326,23 @@ export type VerdictReason =
   | "OFFICIAL_SINGLE"
   /** G2: two independent origins agree. */
   | "INDEPENDENT_AGREEMENT"
-  /** G3: a lone retailer date that has held still long enough. */
+  /** G3: a retailer date that has held still long enough, alone or breaking a tie. */
   | "RETAILER_STREAK"
   /** G8: a lone prerelease claim landing where the game's own schedule says it should. */
   | "SCHEDULE_CORROBORATED"
   /** G4: the only dated evidence is speculative, so no date is published. */
   | "SPECULATIVE_ONLY"
-  /** G5: qualifying claims disagree beyond the agreement window. */
+  /** G5: sources disagree with equal support, so the date already showing stays. */
   | "CONFLICT"
-  /** G6: the agreed date moved further than a release date plausibly moves unannounced. */
+  /** An admin pinned the date and the rules have not reached the same one. */
+  | "PINNED"
+  /** G6: the new date is a big move that has not yet stood for 3 days. */
   | "LARGE_SHIFT"
-  /** G7: nobody reported it this run. The event keeps its date and status. */
+  /** G7: no source stands behind it. The event keeps its date and status. */
   | "ABSENT"
   /** Evidence exists but no rule is satisfied yet. */
   | "AWAITING_CORROBORATION"
-  /** A would-be qualifier is disputed, so it does not qualify. */
+  /** Sources disagree with equal support and nothing is showing yet. */
   | "CONTRADICTED"
   /** Claims exist but none of them states a date. */
   | "NO_DATED_CLAIMS";
@@ -353,15 +359,26 @@ export type ReviewDetail = {
   proposedDate: SerializedDate | null;
   /** The largest disagreement, in days, among the claims that triggered this. */
   gapDays: number | null;
+  /** LARGE_SHIFT only: when the new date was first seen. */
+  pendingSince?: string;
   claims: Array<{
     origin: Origin;
     tier: SourceTier;
     date: SerializedDate;
-    consecutiveRuns: number;
+    /** Calendar days this date has stood. Absent on items from before 2026-12-30, which counted runs. */
+    heldDays?: number;
     seenInCurrentRun: boolean;
     lastSeenAt: string;
     url?: string;
   }>;
+};
+
+/** Something worth logging and telling admins about, for as long as it holds. */
+export type ReviewIssue = {
+  reason: ReviewReason;
+  /** Plain-language account of what was decided and why. */
+  summary: string;
+  detail: ReviewDetail;
 };
 
 export type Verdict = {
@@ -382,10 +399,10 @@ export type Verdict = {
    * showing" always has an answer more specific than a float crossing a line.
    */
   confidence: number;
-  /** Non-null exactly when action is FLAG. */
-  review: { reason: ReviewReason; detail: ReviewDetail } | null;
-  /** Origins whose G3 corroboration streak Apply should zero, because this run contradicted them. */
-  streakResets: Origin[];
+  /** Every issue that holds for this event right now. One that is no longer here has ended. */
+  issues: ReviewIssue[];
+  /** The rules reached the pinned date, so the pin is released. */
+  releasePin: boolean;
   /** Origins whose claims backed the published date, for the run diff. */
   supportingOrigins: Origin[];
 };
@@ -453,8 +470,34 @@ export function datesAgreeWithin(a: CandidateDate | null, b: CandidateDate | nul
   return gap !== null && gap <= days;
 }
 
-export function daysBetween(from: Date, to: Date): number {
-  return (to.getTime() - from.getTime()) / MS_PER_DAY;
+/** Whole UTC calendar days from one moment to another: 23:59 to 00:01 the next day is 1. */
+export function calendarDaysBetween(from: Date, to: Date): number {
+  const day = (date: Date) => Math.floor(date.getTime() / MS_PER_DAY);
+  return day(to) - day(from);
+}
+
+/** The same day or the same span. A RANGE and a WINDOW over the same days are equal. */
+export function isSameDate(a: CandidateDate | null, b: CandidateDate | null): boolean {
+  const span = (date: CandidateDate | null): string => {
+    if (!date || date.kind === "TBD") return "none";
+    if (date.kind === "EXACT") return `day:${date.date.getTime()}`;
+    return `span:${date.start.getTime()}:${date.end.getTime()}`;
+  };
+  return span(a) === span(b);
+}
+
+/** Whether one date is a span that contains the other: "Q4 2026" and 16 October do not disagree. */
+export function oneDateContainsOther(a: CandidateDate | null, b: CandidateDate | null): boolean {
+  const bounds = (date: CandidateDate | null): [number, number] | null => {
+    if (!date || date.kind === "TBD") return null;
+    if (date.kind === "EXACT") return [date.date.getTime(), date.date.getTime()];
+    return [date.start.getTime(), date.end.getTime()];
+  };
+  const left = bounds(a);
+  const right = bounds(b);
+  if (!left || !right) return false;
+  const contains = (outer: [number, number], inner: [number, number]) => outer[0] <= inner[0] && inner[1] <= outer[1];
+  return contains(left, right) || contains(right, left);
 }
 
 /**
@@ -490,6 +533,21 @@ export function serializeDate(date: CandidateDate | null): SerializedDate | null
         start: date.start.toISOString(),
         end: date.end.toISOString(),
       };
+    case "TBD":
+      return { kind: "TBD" };
+  }
+}
+
+/** Inverse of serializeDate. */
+export function deserializeDate(date: SerializedDate | null): CandidateDate | null {
+  if (!date) return null;
+  switch (date.kind) {
+    case "EXACT":
+      return { kind: "EXACT", date: new Date(date.date) };
+    case "RANGE":
+      return { kind: "RANGE", start: new Date(date.start), end: new Date(date.end) };
+    case "WINDOW":
+      return { kind: "WINDOW", granularity: date.granularity, start: new Date(date.start), end: new Date(date.end) };
     case "TBD":
       return { kind: "TBD" };
   }

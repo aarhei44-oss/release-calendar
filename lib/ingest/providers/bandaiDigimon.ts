@@ -16,7 +16,7 @@ import type { FetchContext, Provider } from "./types";
  *
  * Digimon's second origin and its first OFFICIAL one -- the same reasoning as
  * bandaiGundam.ts: without it the game has tcgcsv alone and every date waits
- * out gate rule G3's seven-run retailer streak, where an OFFICIAL claim
+ * out gate rule G3's seven-day hold, where an OFFICIAL claim
  * publishes under G1 on first sight.
  *
  * This is the friendliest of the Bandai pages. It is one page, one `<article>`
@@ -136,6 +136,7 @@ export const bandaiDigimonProvider: Provider = {
   origin: ORIGIN,
   tier: "OFFICIAL",
   games: [GAME],
+  parserVersion: 1,
   fetch: (ctx: FetchContext) => fetchPublisherPages(PROVIDER_KEY, DIGIMON_PAGES, ctx),
   parse: parseDigimon,
 };

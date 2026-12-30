@@ -17,7 +17,7 @@ import type { FetchContext, Provider } from "./types";
  * makes this provider valuable rather than decorative: it means Wikipedia
  * agreeing with TCGplayer is two independent observations, which is gate rule
  * G2, which is the difference between a date publishing this run and a date
- * waiting seven runs for G3.
+ * waiting seven days for G3.
  *
  * For Pokémon it is doing something more specific. Pokémon's only other source
  * is tcgcsv; without Wikipedia and Bulbapedia the game has a single origin and
@@ -99,6 +99,7 @@ export const wikipediaProvider: Provider = {
   origin: "wikipedia",
   tier: "COMMUNITY",
   games: [...new Set(WIKIPEDIA_PAGES.map((page) => page.game))],
+  parserVersion: 1,
   fetch: (ctx: FetchContext) => fetchWikiPages(PROVIDER_KEY, WIKIPEDIA_PAGES, ctx),
   parse: (payload: RawPayloadRecord): Candidate[] =>
     parseWikiPayload({ providerKey: PROVIDER_KEY, origin: "wikipedia", specs: WIKIPEDIA_PAGES, payload }),

@@ -42,6 +42,13 @@ export interface Provider {
   tier: SourceTier;
   /** TcgProfilePackage slugs this provider yields data for, used to scope a run. */
   games: string[];
+  /**
+   * Bump this whenever a change to `parse`, or to anything it calls, could give
+   * a different result for the same bytes. An unchanged page is otherwise never
+   * read again; a new version makes the next run re-read the stored payload,
+   * once. Defaults to 1.
+   */
+  parserVersion?: number;
   fetch(ctx: FetchContext): Promise<RawPayloadRecord>;
   parse(payload: RawPayloadRecord): Candidate[];
 }

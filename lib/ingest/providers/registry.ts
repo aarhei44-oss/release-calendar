@@ -45,7 +45,7 @@ import { ygoprodeckProvider } from "./ygoprodeck";
  * origins, which makes them the only providers whose claims satisfy gate rule
  * G1 -- one official source is enough on its own. Before the Bandai providers,
  * One Piece and Gundam had tcgcsv alone and could only publish through G3's
- * seven-run retailer streak; they were also what first turned G1 from an
+ * seven-day hold; they were also what first turned G1 from an
  * untested branch of the gate into live code.
  *
  * Ravensburger (Lorcana) is still deliberately absent: it states dates only in

@@ -26,7 +26,7 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  * pipeline actually needs: does the TCGplayer row and the wiki row for one
  * physical product end up on ONE ProductSet? That question is the entire
  * precondition for gate rule G2 -- two independent origins agreeing publishes a
- * date immediately, where a lone retailer claim has to survive seven runs of G3
+ * date immediately, where a lone retailer claim has to hold for seven days under G3
  * first -- and before the code identity tier the answer for Pokemon was no.
  *
  * The unit tests in ingestIdentity.test.ts pin the rules. This file pins the
@@ -476,7 +476,7 @@ describe("real fixtures: region as part of the event key", () => {
       origin: candidate.origin,
       tier: ORIGINS[candidate.origin as keyof typeof ORIGINS]?.tier ?? "COMMUNITY",
       date: candidate.date,
-      consecutiveRuns: 1,
+      heldSince: FETCHED_AT,
       seenInCurrentRun: true,
       lastSeenAt: FETCHED_AT,
     });
@@ -520,7 +520,7 @@ describe("real fixtures: cross-origin pairing rate per game", () => {
   /**
    * How many ProductSets in each game carry claims from two origins the gate
    * would treat as independent -- i.e. how many could publish under G2 rather
-   * than waiting out G3's seven-run retailer streak.
+   * than waiting out G3's seven-day hold.
    *
    * These are exact expectations rather than floors on purpose: a number moving
    * in *either* direction is worth a human look. Up may mean a better matcher

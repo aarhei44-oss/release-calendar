@@ -104,7 +104,7 @@ describe("runProviderFreshnessAlarmPass", () => {
     expect(alarm?.clearedAt).toBeNull();
   });
 
-  it("does not re-notify for a standing alarm inside the repeat window", async () => {
+  it("does not re-notify for a standing alarm", async () => {
     const { runProviderFreshnessAlarmPass } = await import("@/lib/ingest/freshness");
     await seedRun(staleProviderKey, "OK", new Date(NOW.getTime() - 72 * HOUR));
 
@@ -118,23 +118,32 @@ describe("runProviderFreshnessAlarmPass", () => {
     expect(dispatchAdminAlarm).not.toHaveBeenCalled();
   });
 
-  it("re-notifies once the repeat window has elapsed, keeping the original openedAt", async () => {
+  it("never repeats an alarm, however long the outage lasts, and keeps the original openedAt", async () => {
     const { runProviderFreshnessAlarmPass } = await import("@/lib/ingest/freshness");
     await seedRun(staleProviderKey, "OK", new Date(NOW.getTime() - 72 * HOUR));
 
     await runProviderFreshnessAlarmPass({ now: NOW });
-    const firstAlarm = await prisma.providerAlarm.findUniqueOrThrow({ where: { providerKey: staleProviderKey } });
     dispatchAdminAlarm.mockClear();
 
-    const later = new Date(NOW.getTime() + (FRESHNESS_THRESHOLDS.repeatAfterHours + 1) * HOUR);
-    const result = await runProviderFreshnessAlarmPass({ now: later });
+    for (const days of [1, 7, 60]) {
+      const result = await runProviderFreshnessAlarmPass({ now: new Date(NOW.getTime() + days * 24 * HOUR) });
+      expect(result.suppressed).toContain(staleProviderKey);
+    }
+    expect(dispatchAdminAlarm).not.toHaveBeenCalled();
+
+    const alarm = await prisma.providerAlarm.findUniqueOrThrow({ where: { providerKey: staleProviderKey } });
+    expect(alarm.openedAt).toEqual(NOW);
+  });
+
+  it("sends nothing itself when the caller puts the result in its own message", async () => {
+    const { runProviderFreshnessAlarmPass } = await import("@/lib/ingest/freshness");
+    await seedRun(staleProviderKey, "OK", new Date(NOW.getTime() - 72 * HOUR));
+
+    const result = await runProviderFreshnessAlarmPass({ now: NOW, notify: false });
 
     expect(result.alarmed).toContain(staleProviderKey);
-    expect(dispatchAdminAlarm).toHaveBeenCalledTimes(1);
-
-    const secondAlarm = await prisma.providerAlarm.findUniqueOrThrow({ where: { providerKey: staleProviderKey } });
-    expect(secondAlarm.openedAt).toEqual(firstAlarm.openedAt);
-    expect(secondAlarm.notifiedAt.getTime()).toBeGreaterThan(firstAlarm.notifiedAt.getTime());
+    expect(result.alarmLines.join()).toContain(`${staleProviderKey}: no successful fetch for 72h`);
+    expect(dispatchAdminAlarm).not.toHaveBeenCalled();
   });
 
   it("clears a standing alarm and dispatches a recovery notice once the provider is fresh again", async () => {

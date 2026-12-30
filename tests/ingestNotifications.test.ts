@@ -57,6 +57,12 @@ describe("toScanChanges", () => {
     expect(result[0].kind).toBe("released");
   });
 
+  it("says nothing about a wrong cancellation being undone", () => {
+    for (const statusAfter of ["CONFIRMED", "ANNOUNCED", "RUMORED"] as const) {
+      expect(toScanChanges([change({ statusBefore: "CANCELLED", statusAfter })], CONTEXT)).toEqual([]);
+    }
+  });
+
   it("skips a change with no status transition", () => {
     const result = toScanChanges([change({ statusBefore: "CONFIRMED", statusAfter: "CONFIRMED" })], CONTEXT);
     expect(result).toEqual([]);

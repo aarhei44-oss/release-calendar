@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "@/lib/prisma";
-import { packPayloadBody } from "@/lib/ingest/orchestrate";
+import { JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS, packPayloadBody } from "@/lib/ingest/orchestrate";
+import { acquireJobLock, releaseJobLock } from "@/data/ingest/ingestRepo";
 import { decodePayloadBody } from "@/lib/ingest/normalize";
 import { registerProvider, unregisterProvider } from "@/lib/ingest/providers/registry";
 import type { Provider } from "@/lib/ingest/providers/types";
@@ -308,8 +309,44 @@ describe("replayRun", () => {
   it("releases the job lock, so a second replay can follow immediately", async () => {
     await replayRun(scanRunId, { now: NOW });
     await expect(replayRun(scanRunId, { now: NOW })).resolves.toBeTruthy();
-    const locks = await prisma.jobLock.findMany({ where: { scopeKey: installId } });
+    const locks = await prisma.jobLock.findMany({ where: { jobName: JOB_NAME } });
     expect(locks).toHaveLength(0);
+  });
+
+  it("refuses while a scan is running", async () => {
+    const lock = await acquireJobLock(JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS);
+    if (!lock) throw new Error("lock not free");
+    try {
+      await expect(replayRun(scanRunId, { now: NOW })).rejects.toThrow(/already running/);
+    } finally {
+      await releaseJobLock(JOB_NAME, LOCK_SCOPE_KEY, lock.ownerId);
+    }
+  });
+
+  it("forgets a claim this run made that a second reading no longer does", async () => {
+    // As after a parser fix: the retailer's row turns out to be a mistake.
+    const fixed: Provider = { ...retailerProvider, parse: (payload) => retailerProvider.parse(payload).slice(0, 1) };
+    registerProvider(fixed);
+    try {
+      await replayRun(scanRunId, { now: NOW });
+      const claims = await prisma.sourceClaim.count({ where: { scanRunId, origin: "tcgplayer" } });
+      expect(claims).toBe(1);
+    } finally {
+      registerProvider(retailerProvider);
+      await replayRun(scanRunId, { now: NOW });
+    }
+  });
+
+  it("refuses a run that a newer one has superseded, and leaves the calendar alone", async () => {
+    const before = await snapshot();
+    const newer = await seedRun([]);
+    try {
+      await expect(replayRun(scanRunId, { now: NOW })).rejects.toThrow(/Only the latest run/);
+      await expect(retryRun(scanRunId, { now: NOW })).rejects.toThrow(/Only the latest run/);
+      expect(await snapshot()).toEqual(before);
+    } finally {
+      await prisma.scanRun.delete({ where: { id: newer } });
+    }
   });
 });
 
@@ -334,8 +371,10 @@ describe("retryRun", () => {
       async fetch(ctx) {
         fetched.push(retailerProvider.key);
         // A retry must not send the stored ETag -- a 304 would leave the run
-        // with the same hole it started with.
+        // with the same hole it started with. Nor the stored hash, which would
+        // do the same for a provider that compares bodies itself.
         expect(ctx.etag).toBeNull();
+        expect(ctx.contentHash).toBeNull();
         const { body, contentHash } = packPayloadBody(RETAILER_ROWS);
         return {
           scanRunId: ctx.scanRunId,
@@ -364,6 +403,58 @@ describe("retryRun", () => {
 
       const providerRuns = await prisma.providerRun.findMany({ where: { scanRunId: runId } });
       expect(providerRuns.every((run) => run.status === "OK")).toBe(true);
+    } finally {
+      registerProvider(retailerProvider);
+    }
+  });
+
+  it.each(["NOT_MODIFIED", "OK"] as const)("never accepts an empty %s answer as a repair", async (status) => {
+    const runId = await seedRun([{ provider: officialProvider, rows: OFFICIAL_ROWS }]);
+    await prisma.providerRun.create({
+      data: { scanRunId: runId, providerKey: retailerProvider.key, status: "FAILED", startedAt: new Date() },
+    });
+    registerProvider({
+      ...retailerProvider,
+      fetch: async (ctx) => ({
+        scanRunId: ctx.scanRunId,
+        providerKey: retailerProvider.key,
+        contentHash: "same",
+        body: new Uint8Array(),
+        fetchedAt: ctx.now,
+        status,
+      }),
+    });
+    try {
+      const result = await retryRun(runId);
+      expect(result.stillFailing).toEqual([retailerProvider.key]);
+      const run = await prisma.providerRun.findFirstOrThrow({ where: { scanRunId: runId, providerKey: retailerProvider.key } });
+      expect(run.status).toBe("FAILED");
+    } finally {
+      registerProvider(retailerProvider);
+    }
+  });
+
+  it("turns a run marked FAILED into a success once a provider is recovered", async () => {
+    const runId = await seedRun([]);
+    await prisma.scanRun.update({ where: { id: runId }, data: { status: "FAILED" } });
+    await prisma.providerRun.create({
+      data: { scanRunId: runId, providerKey: retailerProvider.key, status: "FAILED", startedAt: new Date() },
+    });
+    const { body, contentHash } = packPayloadBody(RETAILER_ROWS);
+    registerProvider({
+      ...retailerProvider,
+      fetch: async (ctx) => ({
+        scanRunId: ctx.scanRunId,
+        providerKey: retailerProvider.key,
+        contentHash,
+        body,
+        fetchedAt: ctx.now,
+        status: "OK",
+      }),
+    });
+    try {
+      await retryRun(runId);
+      expect((await prisma.scanRun.findUniqueOrThrow({ where: { id: runId } })).status).toBe("SUCCEEDED");
     } finally {
       registerProvider(retailerProvider);
     }

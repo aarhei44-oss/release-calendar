@@ -24,7 +24,7 @@ import type { FetchContext, Provider } from "./types";
  * sell and when, which is genuine independent evidence of a street date -- and
  * it is also the source most prone to end-of-month and end-of-quarter
  * placeholders, which is exactly why gate rule G3 makes a lone retailer date
- * hold still for seven runs before it publishes.
+ * hold still for seven days before it publishes.
  */
 
 const PROVIDER_KEY = "tcgcsv";
@@ -316,6 +316,7 @@ export const tcgcsvProvider: Provider = {
   origin: "tcgplayer",
   tier: "RETAILER",
   games: TCGCSV_CATEGORIES.map((entry) => entry.game),
+  parserVersion: 1,
   fetch: fetchTcgcsv,
   parse: parseTcgcsv,
 };

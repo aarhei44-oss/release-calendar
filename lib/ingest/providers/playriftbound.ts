@@ -334,6 +334,7 @@ export const playriftboundProvider: Provider = {
   origin: ORIGIN,
   tier: "OFFICIAL",
   games: [GAME],
+  parserVersion: 1,
   fetch: fetchPlayriftbound,
   parse: parsePlayriftbound,
 };

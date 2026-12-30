@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Prisma } from "@/app/generated/prisma/client";
 import type {
   ProductImageKind,
@@ -6,7 +7,6 @@ import type {
   ReleaseEvent,
   ReleaseEventType,
   ReleaseStatus,
-  ReviewReason,
   ScanScopeType,
   ScanStatus,
   ScanTrigger,
@@ -22,6 +22,8 @@ import {
   type Origin,
   type PublishedState,
   type RawPayloadRecord,
+  type ReviewDetail,
+  type ReviewIssue,
   type RunDiffChange,
 } from "@/lib/ingest/types";
 
@@ -63,6 +65,10 @@ export function productKindFromMeta(meta: Prisma.JsonValue | null | undefined): 
 // the name implies which pipeline holds it.
 // ---------------------------------------------------------------------------
 
+/**
+ * Takes the lock and returns it with a fresh `ownerId`, or null if somebody
+ * else holds it. The caller passes that id back to releaseJobLock.
+ */
 export async function acquireJobLock(jobName: string, scopeKey: string, ttlMs: number) {
   // Wrapped in a transaction so the check-then-write is atomic: two
   // concurrent acquisition attempts for the same (jobName, scopeKey) must
@@ -70,6 +76,7 @@ export async function acquireJobLock(jobName: string, scopeKey: string, ttlMs: n
   return prisma.$transaction(async (tx) => {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + ttlMs);
+    const ownerId = randomUUID();
 
     const existing = await tx.jobLock.findUnique({
       where: { jobName_scopeKey: { jobName, scopeKey } },
@@ -79,16 +86,18 @@ export async function acquireJobLock(jobName: string, scopeKey: string, ttlMs: n
       return null;
     }
 
-    return tx.jobLock.upsert({
+    const lock = await tx.jobLock.upsert({
       where: { jobName_scopeKey: { jobName, scopeKey } },
-      update: { acquiredAt: now, expiresAt },
-      create: { jobName, scopeKey, acquiredAt: now, expiresAt },
+      update: { acquiredAt: now, expiresAt, ownerId },
+      create: { jobName, scopeKey, acquiredAt: now, expiresAt, ownerId },
     });
+    return { ...lock, ownerId };
   });
 }
 
-export async function releaseJobLock(jobName: string, scopeKey: string) {
-  await prisma.jobLock.deleteMany({ where: { jobName, scopeKey } });
+/** Releases a lock only if this owner still holds it: one that outlived its TTL may belong to another run by now. */
+export async function releaseJobLock(jobName: string, scopeKey: string, ownerId: string) {
+  await prisma.jobLock.deleteMany({ where: { jobName, scopeKey, ownerId } });
 }
 
 /**
@@ -212,6 +221,19 @@ export async function getIngestRun(id: string) {
   return prisma.scanRun.findUnique({ where: { id } });
 }
 
+/**
+ * The most recent run that did any ingesting. Retry provenance rows are not
+ * runs: retryRun repairs the original run in place and only records the fact.
+ */
+export async function getLatestIngestRunId(): Promise<string | null> {
+  const run = await prisma.scanRun.findFirst({
+    where: { retryOfRunId: null },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: { id: true },
+  });
+  return run?.id ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Replay substrate: payloads, provider runs, etags
 // ---------------------------------------------------------------------------
@@ -272,14 +294,63 @@ export async function getRawPayloads(scanRunId: string, providerKeys?: string[])
  * So the length filter runs in the query and only the one chosen body is read.
  */
 export async function getLatestStoredPayload(providerKey: string) {
-  const rows = await prisma.$queryRaw<{ id: string }[]>`
-    SELECT "id" FROM "RawPayload"
+  const ref = await getLatestStoredPayloadRef(providerKey);
+  return ref ? prisma.rawPayload.findUnique({ where: { id: ref.id } }) : null;
+}
+
+/** As getLatestStoredPayload, without the body: enough to tell whether it has been read yet. */
+export async function getLatestStoredPayloadRef(
+  providerKey: string,
+): Promise<{ id: string; scanRunId: string } | null> {
+  const rows = await prisma.$queryRaw<{ id: string; scanRunId: string }[]>`
+    SELECT "id", "scanRunId" FROM "RawPayload"
      WHERE "providerKey" = ${providerKey} AND length("body") > 0
      ORDER BY "fetchedAt" DESC
      LIMIT 1
   `;
-  if (rows.length === 0) return null;
-  return prisma.rawPayload.findUnique({ where: { id: rows[0].id } });
+  return rows[0] ?? null;
+}
+
+/** This provider's stored payloads that have a body, newest first: ids only, so the caller loads one body at a time. */
+export async function listStoredPayloadRefs(providerKey: string, limit: number): Promise<{ id: string }[]> {
+  return prisma.$queryRaw<{ id: string }[]>`
+    SELECT "id" FROM "RawPayload"
+     WHERE "providerKey" = ${providerKey} AND length("body") > 0
+     ORDER BY "fetchedAt" DESC
+     LIMIT ${limit}
+  `;
+}
+
+export async function getStoredPayload(id: string) {
+  return prisma.rawPayload.findUnique({ where: { id } });
+}
+
+/** When each provider was last successfully read for each of these installs. */
+export async function getProviderReads(installIds: string[]) {
+  if (installIds.length === 0) return [];
+  return prisma.providerRead.findMany({ where: { tcgProfileInstallId: { in: installIds } } });
+}
+
+/**
+ * Records that a provider was read for an install, which makes this run's
+ * claims the standing ones. Called only after they have been written: a run
+ * that dies in between leaves the earlier claims standing and the payload
+ * unread, so the next run reads it again.
+ */
+export async function recordProviderRead(params: {
+  providerKey: string;
+  tcgProfileInstallId: string;
+  scanRunId: string;
+  payloadRunId: string;
+  parserVersion: number;
+  readAt: Date;
+}) {
+  const { providerKey, tcgProfileInstallId, ...fields } = params;
+  return prisma.providerRead.upsert({
+    where: { providerKey_tcgProfileInstallId: { providerKey, tcgProfileInstallId } },
+    update: fields,
+    create: params,
+  });
 }
 
 export async function recordProviderRun(params: {
@@ -417,8 +488,7 @@ export async function listProviderAlarms() {
 }
 
 /**
- * Opens an alarm for a provider, or re-stamps a standing one after the repeat
- * window. Upserted on providerKey so an episode reuses its row: the pass asks
+ * Opens an alarm for a provider. Upserted on providerKey so an episode reuses its row: the pass asks
  * "is this provider alarmed right now", never "how many times has it ever
  * been", and one row per provider makes the former a single lookup.
  */
@@ -455,97 +525,125 @@ export async function clearProviderAlarm(providerKey: string, clearedAt: Date) {
 }
 
 // ---------------------------------------------------------------------------
-// Review queue
+// Decision log (ReviewItem)
+//
+// What the gate decided about doubtful dates, and why. Rows are opened, updated
+// and closed by the pipeline alone; an admin reads them and is alerted to them.
 // ---------------------------------------------------------------------------
 
-/**
- * Every unresolved ReviewItem, newest first, with enough of the event to name
- * it in the admin queue.
- *
- * `summary` is selected but is currently always null -- it is where a future
- * automated reviewer would write a plain-language explanation. The UI renders
- * the raw claim comparison out of `detail` when it is null rather than
- * inventing prose, because a fabricated "summary" of a date conflict is
- * exactly the kind of confident-sounding wrong thing a human would then act
- * on.
- */
-export async function listOpenReviewItems(limit = 50) {
-  return prisma.reviewItem.findMany({
+/** The log for the admin tab: what is going on now, then what has ended, newest first within each. */
+export async function listReviewItems(limit = 50) {
+  const include = {
+    releaseEvent: {
+      select: {
+        id: true,
+        type: true,
+        region: true,
+        status: true,
+        isManualOverride: true,
+        dateType: true,
+        dateExact: true,
+        dateStart: true,
+        dateEnd: true,
+        windowGranularity: true,
+        windowStart: true,
+        windowEnd: true,
+        productSet: { select: { name: true, code: true, install: { select: { package: { select: { name: true } } } } } },
+      },
+    },
+  } satisfies Prisma.ReviewItemInclude;
+  const open = await prisma.reviewItem.findMany({
     where: { resolvedAt: null },
     orderBy: { createdAt: "desc" },
     take: limit,
+    include,
+  });
+  const ended = await prisma.reviewItem.findMany({
+    where: { resolvedAt: { not: null } },
+    orderBy: { resolvedAt: "desc" },
+    take: limit,
+    include,
+  });
+  return [...open, ...ended].slice(0, limit);
+}
+
+/** Every open item in these installs, for the gate (a pending move) and Apply (what has ended). */
+export async function getOpenReviewItems(installIds: string[]) {
+  if (installIds.length === 0) return [];
+  return prisma.reviewItem.findMany({
+    where: { resolvedAt: null, releaseEvent: { productSet: { tcgProfileInstallId: { in: installIds } } } },
+    orderBy: { createdAt: "asc" },
+  });
+}
+
+export async function openReviewItem(params: { releaseEventId: string; issue: ReviewIssue; now: Date }) {
+  return prisma.reviewItem.create({
+    data: {
+      releaseEventId: params.releaseEventId,
+      reason: params.issue.reason,
+      summary: params.issue.summary,
+      detail: params.issue.detail as unknown as Prisma.InputJsonValue,
+      createdAt: params.now,
+    },
+  });
+}
+
+/** Refreshes an open item with today's account of the same issue, so one issue is one row however long it lasts. */
+export async function updateReviewItem(id: string, issue: ReviewIssue) {
+  return prisma.reviewItem.update({
+    where: { id },
+    data: { summary: issue.summary, detail: issue.detail as unknown as Prisma.InputJsonValue },
+  });
+}
+
+export async function closeReviewItem(params: { id: string; note: string; now: Date }) {
+  return prisma.reviewItem.update({
+    where: { id: params.id },
+    data: { resolvedAt: params.now, resolvedNote: params.note },
+  });
+}
+
+/** Items whose start or end admins have not been told about yet, oldest first. */
+export async function getUnannouncedReviewItems() {
+  const items = await prisma.reviewItem.findMany({
+    where: { OR: [{ startNotifiedAt: null }, { resolvedAt: { not: null }, endNotifiedAt: null }] },
+    orderBy: { createdAt: "asc" },
     include: {
       releaseEvent: {
         select: {
-          id: true,
           type: true,
           region: true,
-          status: true,
-          isManualOverride: true,
-          dateType: true,
-          dateExact: true,
-          dateStart: true,
-          dateEnd: true,
-          windowGranularity: true,
-          windowStart: true,
-          windowEnd: true,
           productSet: { select: { name: true, code: true, install: { select: { package: { select: { name: true } } } } } },
         },
       },
     },
   });
+  return items.map((item) => ({
+    id: item.id,
+    reason: item.reason,
+    summary: item.summary,
+    resolvedAt: item.resolvedAt,
+    resolvedNote: item.resolvedNote,
+    startAnnounced: item.startNotifiedAt !== null,
+    gameName: item.releaseEvent.productSet.install.package.name,
+    productSetName: item.releaseEvent.productSet.name ?? item.releaseEvent.productSet.code ?? "Untitled release",
+    eventType: item.releaseEvent.type,
+    eventRegion: item.releaseEvent.region,
+  }));
 }
 
-export async function countOpenReviewItems(): Promise<number> {
-  return prisma.reviewItem.count({ where: { resolvedAt: null } });
+export async function markReviewItemsAnnounced(items: { id: string; ended: boolean }[], now: Date) {
+  const ended = items.filter((item) => item.ended).map((item) => item.id);
+  const open = items.filter((item) => !item.ended).map((item) => item.id);
+  // An item that ended is fully announced by its ending, even if its start never was.
+  await prisma.reviewItem.updateMany({ where: { id: { in: ended }, startNotifiedAt: null }, data: { startNotifiedAt: now } });
+  await prisma.reviewItem.updateMany({ where: { id: { in: ended } }, data: { endNotifiedAt: now } });
+  await prisma.reviewItem.updateMany({ where: { id: { in: open } }, data: { startNotifiedAt: now } });
 }
 
-export async function getReviewItem(id: string) {
-  return prisma.reviewItem.findUnique({ where: { id } });
-}
-
-/**
- * Records a human's decision on a review item, and -- when they accepted a
- * specific claim's date -- pins that date onto the event.
- *
- * `isManualOverride` is the load-bearing part. Without it the next scan's
- * verdict would write straight over the date a human just chose, and the queue
- * would hand the same conflict back tomorrow, forever. applyVerdictToEvent
- * already honours it, so setting it here is enough to make the decision stick.
- *
- * Done in one transaction so an event can never end up pinned to a date whose
- * review item still reads as open, or vice versa.
- */
-export async function resolveReviewItem(params: {
-  id: string;
-  note: string;
-  /** Null for "keep the current value" and "dismiss"; a date for "accept this claim". */
-  acceptedDate: CandidateDate | null;
-  now: Date;
-}) {
-  return prisma.$transaction(async (tx) => {
-    const item = await tx.reviewItem.findUniqueOrThrow({
-      where: { id: params.id },
-      select: { id: true, releaseEventId: true, resolvedAt: true },
-    });
-    if (item.resolvedAt) throw new Error("That review item has already been resolved.");
-
-    if (params.acceptedDate) {
-      await tx.releaseEvent.update({
-        where: { id: item.releaseEventId },
-        data: {
-          ...toEventDateColumns(params.acceptedDate),
-          isManualOverride: true,
-          manualNotes: params.note,
-        },
-      });
-    }
-
-    return tx.reviewItem.update({
-      where: { id: params.id },
-      data: { resolvedAt: params.now, resolvedNote: params.note },
-    });
-  });
+/** Narrows a stored detail. Rows from older code can lack fields, so callers must treat each as optional. */
+export function reviewDetailOf(detail: Prisma.JsonValue): Partial<ReviewDetail> {
+  return detail && typeof detail === "object" && !Array.isArray(detail) ? (detail as unknown as Partial<ReviewDetail>) : {};
 }
 
 export async function getProviderEtag(providerKey: string) {
@@ -719,6 +817,7 @@ export async function getPublishedState(releaseEventId: string): Promise<Publish
     where: { id: releaseEventId },
     select: {
       status: true,
+      isManualOverride: true,
       dateType: true,
       dateExact: true,
       dateStart: true,
@@ -730,7 +829,7 @@ export async function getPublishedState(releaseEventId: string): Promise<Publish
   });
   if (!event) return null;
   const date = fromEventDateColumns(event);
-  return { date: date.kind === "TBD" ? null : date, status: event.status };
+  return { date: date.kind === "TBD" ? null : date, status: event.status, pinned: event.isManualOverride };
 }
 
 /**
@@ -751,8 +850,8 @@ export async function getPublishedState(releaseEventId: string): Promise<Publish
  * value, so the source could not correct it either.
  *
  * Worst hit was rule G3, whose entire purpose is that a lone retailer date must
- * hold still for seven runs before anyone believes it. Seeding published it on
- * run one and G3 had nothing left to gate. G5 and G6 were weakened the same
+ * hold still for a week before anyone believes it. Seeding published it on day
+ * one and G3 had nothing left to gate. G5 and G6 were weakened the same
  * way, since both compare against a "published" date that was never published.
  *
  * Note this only ever governed *newly created* rows. Events already carrying a
@@ -778,8 +877,7 @@ export async function getPublishedState(releaseEventId: string): Promise<Publish
  * Derived rows are excluded from the lookup (`derivedFromEventId: null`). A
  * computed prerelease shares the (productSet, PRERELEASE, region) triple with a
  * sourced one, so without this filter the gate would find a row it has no
- * claims for, hand it to the absence sweep on the next run, and eventually
- * cancel a date the derivation pass is still actively maintaining. The two
+ * claims for, and judge a date the derivation pass is maintaining. The two
  * populations stay disjoint: the gate owns rows with claims, the derivation
  * pass owns rows with an anchor.
  */
@@ -834,6 +932,7 @@ export async function upsertIngestClaim(
     url: string;
     host?: string;
     date: CandidateDate;
+    heldSince: Date;
     now: Date;
   },
   db: Db = prisma,
@@ -845,6 +944,8 @@ export async function upsertIngestClaim(
     // what v1's dateFieldsForClaim does, so both pipelines' claims read alike.
     dateStart: columns.dateStart ?? columns.windowStart,
     dateEnd: columns.dateEnd ?? columns.windowEnd,
+    windowGranularity: columns.windowGranularity,
+    heldSince: params.heldSince,
   };
 
   return db.sourceClaim.upsert({
@@ -885,9 +986,8 @@ export async function upsertIngestClaim(
  * Date columns are written from `date` on every action, not only PUBLISH: for
  * HOLD/FLAG/STALE the gate restates the previously published value, so the
  * write is a no-op that also normalizes any stale columns left over from an
- * earlier date kind. Manual overrides are respected exactly as v1 does --
- * claims still get recorded for visibility, but the crawler never moves a date
- * a human has pinned.
+ * earlier date kind. A date an admin pinned is never moved; `releasePin` says
+ * the rules now agree with it, so the pin is dropped.
  */
 export async function applyVerdictToEvent(
   params: {
@@ -897,6 +997,7 @@ export async function applyVerdictToEvent(
     confidence: number;
     /** Null when this run observed nothing for the event, so an absent run does not refresh its freshness stamp. */
     lastSeenAt: Date | null;
+    releasePin?: boolean;
   },
   db: Db = prisma,
 ) {
@@ -911,33 +1012,9 @@ export async function applyVerdictToEvent(
       status: params.status,
       confidence: params.confidence,
       ...(params.lastSeenAt ? { lastSeenAt: params.lastSeenAt } : {}),
-      ...(event.isManualOverride ? {} : toEventDateColumns(params.date)),
+      ...(event.isManualOverride && !params.releasePin ? {} : toEventDateColumns(params.date)),
+      ...(params.releasePin ? { isManualOverride: false } : {}),
     },
-  });
-}
-
-/**
- * Opens a review item, or leaves the existing open one alone.
- *
- * Re-flagging the same unresolved conflict every run would bury the queue in
- * duplicates of one problem, so an open item for the same (event, reason) is
- * refreshed with the latest detail instead of being duplicated. A *resolved*
- * item is never reopened -- if the conflict recurs after somebody dealt with
- * it, that is genuinely new information and gets its own row.
- */
-export async function openReviewItem(params: {
-  releaseEventId: string;
-  reason: ReviewReason;
-  detail: Prisma.InputJsonValue;
-}) {
-  const existing = await prisma.reviewItem.findFirst({
-    where: { releaseEventId: params.releaseEventId, reason: params.reason, resolvedAt: null },
-  });
-  if (existing) {
-    return prisma.reviewItem.update({ where: { id: existing.id }, data: { detail: params.detail } });
-  }
-  return prisma.reviewItem.create({
-    data: { releaseEventId: params.releaseEventId, reason: params.reason, detail: params.detail },
   });
 }
 
@@ -958,18 +1035,16 @@ export async function getRunDiff(scanRunId: string) {
 /**
  * Live events the v2 pipeline has claimed before, in the given installs.
  *
- * This is how rule G7 ever gets a chance to fire: an event nobody reported
- * this run is, by definition, not in the run's candidate set, so the
- * orchestrator has to go looking for it. Scoped to events carrying at least
- * one origin-bearing claim so v2 never passes judgement on rows only the v1
- * crawler has ever touched -- while both pipelines coexist, each owns what it
- * wrote.
+ * An event no page mentioned this run still has to be judged: its sources'
+ * earlier claims may stand, a big move may have served its time. Scoped to
+ * events carrying at least one origin-bearing claim, plus any marked CANCELLED,
+ * whose status has to be repaired whether or not it has claims (gate.ts).
  *
  * Derived prerelease rows are excluded explicitly as well as implicitly. They
  * carry no claims at all, so the clause above already skips them; stating it
  * outright means a future change that writes any claim against a derived row
- * cannot silently hand it to the absence sweep, which knows nothing about the
- * shelf date it is computed from.
+ * cannot silently hand it to the gate, which knows nothing about the shelf
+ * date it is computed from.
  */
 export async function getIngestTrackedEvents(installIds: string[]) {
   if (installIds.length === 0) return [];
@@ -978,9 +1053,17 @@ export async function getIngestTrackedEvents(installIds: string[]) {
       archivedAt: null,
       derivedFromEventId: null,
       productSet: { tcgProfileInstallId: { in: installIds } },
-      sourceClaims: { some: { origin: { not: null } } },
+      OR: [{ sourceClaims: { some: { origin: { not: null } } } }, { status: "CANCELLED" }],
     },
-    select: { id: true, productSetId: true },
+    select: {
+      id: true,
+      productSetId: true,
+      type: true,
+      region: true,
+      productSet: { select: { tcgProfileInstallId: true } },
+    },
+    // Stable, so a replay judges events in the same order.
+    orderBy: { createdAt: "asc" },
   });
 }
 
@@ -1201,10 +1284,32 @@ export async function archiveDerivedPrereleaseEvent(releaseEventId: string, now:
 }
 
 /**
- * Prior claims for an event, for rebuilding the gate's ClaimRecord set --
- * specifically the G3 corroboration streak, which is "how many consecutive
- * runs has this origin said this same date".
+ * Deletes claims this run wrote on an earlier pass and did not restate on this
+ * one. Only a replay or retry can leave any: a fixed parser no longer yields a
+ * product the old one did, and its claim must not stay standing.
  */
+export async function deleteUnrestatedClaims(params: {
+  scanRunId: string;
+  origins: Origin[];
+  tcgProfileInstallId: string;
+  /** Events each origin did restate, as `${origin}\0${releaseEventId}`. */
+  restated: Set<string>;
+}): Promise<number> {
+  const claims = await prisma.sourceClaim.findMany({
+    where: {
+      scanRunId: params.scanRunId,
+      origin: { in: params.origins },
+      releaseEvent: { productSet: { tcgProfileInstallId: params.tcgProfileInstallId } },
+    },
+    select: { id: true, origin: true, releaseEventId: true },
+  });
+  const stale = claims.filter((claim) => !params.restated.has(`${claim.origin}\0${claim.releaseEventId}`));
+  if (stale.length === 0) return 0;
+  const { count } = await prisma.sourceClaim.deleteMany({ where: { id: { in: stale.map((claim) => claim.id) } } });
+  return count;
+}
+
+/** Every claim any origin has made about an event, for working out what each one currently says (lib/ingest/claims.ts). */
 export async function getClaimHistoryForEvent(releaseEventId: string) {
   return prisma.sourceClaim.findMany({
     where: { releaseEventId, origin: { not: null } },
@@ -1217,6 +1322,8 @@ export async function getClaimHistoryForEvent(releaseEventId: string) {
       dateExact: true,
       dateStart: true,
       dateEnd: true,
+      windowGranularity: true,
+      heldSince: true,
       lastVerifiedAt: true,
       createdAt: true,
     },

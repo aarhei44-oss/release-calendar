@@ -1,7 +1,15 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { logEvent } from "@/lib/logger";
-import { emptyTotals, runStagesFromPayloads, type IngestTotals } from "./orchestrate";
+import {
+  emptyTotals,
+  everyProviderFailed,
+  JOB_NAME,
+  LOCK_SCOPE_KEY,
+  LOCK_TTL_MS,
+  runStagesFromPayloads,
+  type IngestTotals,
+} from "./orchestrate";
 import { getProvider } from "./providers/registry";
 import type { FetchContext } from "./providers/types";
 
@@ -12,15 +20,14 @@ import type { FetchContext } from "./providers/types";
  * The two operations look similar and are deliberately different in one
  * respect. `replayRun` performs **no network I/O at all** -- not a conditional
  * GET, not a HEAD, nothing. That is the property that makes it useful: a
- * parser fix or a gate-rule change can be tried against a real historical run
+ * parser fix or a gate-rule change can be tried against real stored bytes
  * and the only thing that varies is our code. `retryRun` is the one that is
  * allowed to talk to the network, and only to the providers that produced
  * nothing at all last time.
+ *
+ * Both work on the latest run only. An older run's evidence has been superseded,
+ * and applying it again would put old dates back on the calendar.
  */
-
-const LOCK_TTL_MS = 10 * 60 * 1000;
-/** Shared with v1 and with runIngest -- see orchestrate.ts's JOB_NAME for why. */
-const JOB_NAME = "crawler";
 
 /**
  * Stages the pipeline can be resumed from. Only Fetch is excluded: replay's
@@ -60,51 +67,64 @@ export type ReplayResult = { scanRunId: string; totals: IngestTotals };
  * database state as replaying it once.
  */
 export async function replayRun(runId: string, options: ReplayOptions = {}): Promise<ReplayResult> {
-  const start = Date.now();
-  const now = options.now ?? new Date();
+  return withLatestRun(runId, (run) => replayLocked(run, options));
+}
+
+type StoredRun = NonNullable<Awaited<ReturnType<typeof ingestRepo.getIngestRun>>>;
+
+/** Runs `work` under the ingest lock, having checked under it that this is still the latest run. */
+async function withLatestRun<T>(runId: string, work: (run: StoredRun) => Promise<T>): Promise<T> {
   const run = await ingestRepo.getIngestRun(runId);
   if (!run) throw new Error(`No such run: ${runId}`);
 
-  const lockScopeKey = run.scopeType === "INSTALL" && run.scopeId ? run.scopeId : "global";
-  const lock = await ingestRepo.acquireJobLock(JOB_NAME, lockScopeKey, LOCK_TTL_MS);
-  if (!lock) throw new Error("a scan is already running for this scope");
-
+  const lock = await ingestRepo.acquireJobLock(JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS);
+  if (!lock) throw new Error("a scan is already running");
   try {
-    // Scoped to the run's own scope, not to "everything enabled now" -- a
-    // replay must reproduce the run, and widening its scope after the fact
-    // would let it pass judgement (in particular G7's absence sweep) over
-    // installs the original run never looked at.
-    const installs = await ingestRepo.getInstallsForScan(run.scopeType, run.scopeId ?? undefined);
-
-    // diffChanges is discarded here on purpose: replaying a run re-derives its
-    // conclusions from stored bytes, but must never re-fire the subscriber/
-    // follower "new release" notifications that a live run sends for the same
-    // diff (see orchestrate.ts's executeIngest, the only caller that dispatches
-    // them) -- a replay can happen any number of times, days or weeks later.
-    // releasedEvents is dropped for the same reason: a replay must not re-announce
-    // a release.
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- destructured purely to drop it, see comment above
-    const { diffChanges: _diffChanges, releasedEvents: _releasedEvents, ...stageTotals } = await runStagesFromPayloads({
-      scanRunId: runId,
-      now,
-      installs,
-      providerKeys: options.providers,
-    });
-    const totals: IngestTotals = { ...emptyTotals(), ...stageTotals };
-
-    logEvent({
-      action: "ingest.replayRun",
-      scanRunId: runId,
-      fromStage: options.fromStage ?? "normalize",
-      providers: options.providers?.join(",") ?? "all",
-      durationMs: Date.now() - start,
-      outcome: "success",
-      ...totals,
-    });
-    return { scanRunId: runId, totals };
+    if ((await ingestRepo.getLatestIngestRunId()) !== runId) {
+      throw new Error("Only the latest run can be replayed or retried: a newer run has superseded this one's data.");
+    }
+    return await work(run);
   } finally {
-    await ingestRepo.releaseJobLock(JOB_NAME, lockScopeKey);
+    await ingestRepo.releaseJobLock(JOB_NAME, LOCK_SCOPE_KEY, lock.ownerId);
   }
+}
+
+async function replayLocked(run: StoredRun, options: ReplayOptions): Promise<ReplayResult> {
+  const start = Date.now();
+  const now = options.now ?? new Date();
+  const runId = run.id;
+
+  // Scoped to the run's own scope, not to "everything enabled now" -- a
+  // replay must reproduce the run, and widening its scope after the fact
+  // would let it pass judgement over installs the original run never looked at.
+  const installs = await ingestRepo.getInstallsForScan(run.scopeType, run.scopeId ?? undefined);
+
+  // diffChanges is discarded here on purpose: replaying a run re-derives its
+  // conclusions from stored bytes, but must never re-fire the subscriber/
+  // follower "new release" notifications that a live run sends for the same
+  // diff (see orchestrate.ts's executeIngest, the only caller that dispatches
+  // them) -- a replay can happen any number of times, days or weeks later.
+  // releasedEvents is dropped for the same reason: a replay must not re-announce
+  // a release.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- destructured purely to drop it, see comment above
+  const { diffChanges: _diffChanges, releasedEvents: _releasedEvents, ...stageTotals } = await runStagesFromPayloads({
+    scanRunId: runId,
+    now,
+    installs,
+    providerKeys: options.providers,
+  });
+  const totals: IngestTotals = { ...emptyTotals(), ...stageTotals };
+
+  logEvent({
+    action: "ingest.replayRun",
+    scanRunId: runId,
+    fromStage: options.fromStage ?? "normalize",
+    providers: options.providers?.join(",") ?? "all",
+    durationMs: Date.now() - start,
+    outcome: "success",
+    ...totals,
+  });
+  return { scanRunId: runId, totals };
 }
 
 export type RetryResult = ReplayResult & {
@@ -131,11 +151,18 @@ export async function retryRun(
   runId: string,
   options: { now?: Date; fetchImpl?: typeof globalThis.fetch } = {},
 ): Promise<RetryResult> {
+  // Locked before the first request, so a scan starting meanwhile can't fetch
+  // the same pages or write the same run.
+  return withLatestRun(runId, (run) => retryLocked(run, options));
+}
+
+async function retryLocked(
+  run: StoredRun,
+  options: { now?: Date; fetchImpl?: typeof globalThis.fetch },
+): Promise<RetryResult> {
+  const runId = run.id;
   const now = options.now ?? new Date();
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-
-  const run = await ingestRepo.getIngestRun(runId);
-  if (!run) throw new Error(`No such run: ${runId}`);
 
   const failedKeys = await ingestRepo.getFailedProviderKeys(runId);
   const refetched: string[] = [];
@@ -148,20 +175,22 @@ export async function retryRun(
       continue;
     }
     const startedAt = new Date();
-    const stored = await ingestRepo.getProviderEtag(provider.key);
     const ctx: FetchContext = {
       scanRunId: runId,
-      // Deliberately *not* sending the stored ETag on a retry: the previous
-      // attempt produced no body, so a 304 here would leave the run with the
+      // Neither the stored ETag nor the stored hash: the previous attempt
+      // produced no body, so an "unchanged" answer would leave the run with the
       // same hole it started with while looking like a success.
       etag: null,
-      contentHash: stored?.contentHash ?? null,
+      contentHash: null,
       fetch: fetchImpl,
       now,
     };
 
     try {
       const payload = await provider.fetch(ctx);
+      if (payload.status === "NOT_MODIFIED" || (payload.status === "OK" && payload.body.length === 0)) {
+        throw new Error("the retry was answered with no content");
+      }
       await ingestRepo.saveRawPayload({ ...payload, scanRunId: runId });
       await ingestRepo.recordProviderRun({
         scanRunId: runId,
@@ -187,7 +216,15 @@ export async function retryRun(
     }
   }
 
-  const replayed = await replayRun(runId, { now });
+  const replayed = await replayLocked(run, { now });
+
+  // A run marked FAILED because no provider worked is one no longer.
+  if (run.status === "FAILED" && refetched.length > 0 && !(await everyProviderFailed(runId))) {
+    await ingestRepo.finalizeIngestRun(runId, {
+      status: "SUCCEEDED",
+      totals: replayed.totals as unknown as Prisma.InputJsonValue,
+    });
+  }
 
   // Provenance row: what was repaired, and from which run.
   await ingestRepo.createIngestRun({

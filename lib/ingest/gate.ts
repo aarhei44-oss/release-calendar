@@ -2,10 +2,13 @@ import type { ReleaseStatus, SourceDisposition } from "@/app/generated/prisma/cl
 import { computeConfidenceAndStatus, type ClaimForConfidence } from "./confidence";
 import {
   ORIGINS,
+  calendarDaysBetween,
   dateGapDays,
   datesAgreeWithin,
   hasDate,
   isPastDate,
+  isSameDate,
+  oneDateContainsOther,
   originsAreIndependent,
   serializeDate,
   tierRank,
@@ -14,36 +17,41 @@ import {
   type GateRule,
   type Origin,
   type OriginRegistry,
+  type PendingMove,
   type PublishedState,
   type ReviewDetail,
+  type ReviewIssue,
   type Verdict,
   type VerdictReason,
 } from "./types";
 
 /**
- * The gate: given everything known about one release event, decide what the
- * calendar should show.
+ * The gate: given every source's standing word about one release event, decide
+ * what the calendar should show.
  *
- * This is the module the whole v2 rebuild exists for. The v1 crawler decided
- * visibility by accumulating a confidence float and comparing it to a
- * threshold, which meant "why is this date showing?" had no answer better than
- * "0.62 > 0.6" -- and worse, that a pile of low-quality agreement could
- * outvote a single authoritative correction, and that whichever source
- * happened to run last silently won a disagreement.
+ * The date is chosen by the first of these that applies:
  *
- * Here, visibility is decided by named rules (G1..G8) with explicit
- * thresholds, and confidence is computed but demoted to a display and
- * review-ranking signal. Every verdict names the rule that produced it.
+ *  1. An official date (G1).
+ *  2. The date most independent sources agree on, within 3 days (G2).
+ *  3. On a tie, the date already showing (G5).
+ *  4. On a tie with nothing showing, a retailer's date once it has held for 7
+ *     days (G3).
+ *  5. One source alone: a prerelease date matching the game's schedule (G8), or
+ *     a retailer's date once it has held for 7 days (G3).
+ *
+ * A chosen date more than 14 days from the one showing then has to stand for 3
+ * days before it is applied (G6). Nothing here waits for a person: every
+ * outcome either applies now or resolves itself as the evidence settles.
  *
  * Two properties are structural, not incidental:
  *
  *  - It is a pure function. No I/O, no imports that reach a database, and no
  *    reads of the system clock: `now` is an input. That is what makes replay
- *    (lib/ingest/replay.ts) meaningful -- re-running a stored run with a
- *    changed rule set gives a deterministic, diffable answer.
- *  - It never deletes, archives or cancels anything. A release that vanished
- *    from every source keeps its date and status (G7): silence is not evidence,
- *    and only an actual announcement can say a product was cancelled.
+ *    (lib/ingest/replay.ts) meaningful.
+ *  - It never deletes, archives or cancels anything. Silence is not evidence
+ *    (G7), and only an actual announcement can say a product was cancelled. An
+ *    event it finds CANCELLED was marked by a rule that used to infer it, so
+ *    that status is always replaced (see repairedStatus).
  */
 
 /**
@@ -53,21 +61,21 @@ import {
  *  - agreementDays: release dates get restated with a day or two of slop
  *    across time zones and "street date vs. ship date" conventions. Three days
  *    absorbs that without absorbing a genuine one-week delay.
- *  - retailerCorroborationRuns: retailer listings routinely carry placeholder
- *    dates (end-of-month, end-of-quarter) that get corrected within a few
- *    days. Requiring the same date across seven consecutive runs outlives the
- *    placeholder churn without waiting so long that real dates arrive late.
- *  - largeShiftDays: publishers announce delays. A date that moves more than
- *    two weeks with nobody saying anything is far more likely to be a parsing
- *    or identity error than a real schedule change.
+ *  - retailerHoldDays: retailer listings routinely carry placeholder dates
+ *    (end-of-month, end-of-quarter) that get corrected within a few days.
+ *  - largeShiftDays / largeShiftHoldDays: a date that jumps more than two weeks
+ *    is as likely to be a parsing or identity error as a real delay. An error
+ *    is usually gone within days; a delay is still there.
  */
 export const GATE_THRESHOLDS = {
   /** Max distance, in days, at which two dates count as the same date. */
   agreementDays: 3,
-  /** Consecutive runs an unchanged lone RETAILER claim must survive before it publishes. */
-  retailerCorroborationRuns: 7,
-  /** A published date moving further than this, in days, is flagged rather than applied. */
+  /** Calendar days a RETAILER date must have held before it can publish without agreement. */
+  retailerHoldDays: 7,
+  /** A published date moving further than this, in days, has to stand for a while first. */
   largeShiftDays: 14,
+  /** Calendar days such a move must stand before it is applied. */
+  largeShiftHoldDays: 3,
 } as const;
 
 const DEFAULT_CONFIDENCE_WEIGHT = 0.8;
@@ -75,445 +83,412 @@ const DEFAULT_CONFIDENCE_WEIGHT = 0.8;
 export type GateInput = {
   /** Injected rather than read from Date.now() so every rule is testable at an exact boundary. */
   now: Date;
-  /** Every claim on record for this event, including ones this run did not observe (G7 needs those). */
+  /** Every *standing* claim about this event, at most one per origin (lib/ingest/claims.ts). */
   claims: ClaimRecord[];
-  /** What the event currently shows, or null for an event that has never published a date. */
+  /** What the event currently shows, or null for an event created this run. */
   published: PublishedState | null;
-  /** Defaults to the production ORIGINS; tests and later phases can substitute their own lineage. */
+  /** Defaults to the production ORIGINS; tests can substitute their own lineage. */
   origins?: OriginRegistry;
   /**
-   * Dates this event is independently expected to fall on, from something other
-   * than a source claim. In practice: the prerelease dates a game's published
-   * schedule implies for its shelf date (lib/ingest/prerelease.ts), supplied by
-   * the orchestrator for PRERELEASE groups only.
-   *
-   * Empty (the default) for every other event, which makes G8 inert -- the gate
-   * has no opinion about schedules it was not handed.
+   * Dates this event is independently expected to fall on: the prerelease dates
+   * a game's published schedule implies for its shelf date
+   * (lib/ingest/prerelease.ts), supplied for PRERELEASE groups only. Empty for
+   * every other event, which makes G8 inert.
    */
   expectedDates?: CandidateDate[];
+  /** The big move already waiting on this event, if any. */
+  pendingMove?: PendingMove | null;
+  /** Official origins that used to list this product and, when last read, no longer did. */
+  removedFrom?: Origin[];
 };
 
-/** One way the evidence could justify publishing a date, before conflict and shift checks. */
-type Proposal = {
-  rule: Extract<GateRule, "G1" | "G2" | "G3" | "G8">;
-  date: CandidateDate;
-  /** The claims that back it; their union across proposals is the "qualifying" set G5 examines. */
-  claims: ClaimRecord[];
-  /** Tier of the claim whose date was taken -- the tiebreak when several proposals stand. */
-  tier: ClaimRecord["tier"];
-};
+/** The date the evidence supports, before pins and big moves are considered. */
+type Choice =
+  | { kind: "PUBLISH"; rule: GateRule; reason: VerdictReason; date: CandidateDate; origins: Origin[] }
+  | { kind: "HOLD"; rule: GateRule; reason: VerdictReason; origins: Origin[] };
 
 export function evaluateGate(input: GateInput): Verdict {
-  const registry = input.origins ?? ORIGINS;
   const { claims, published, now } = input;
+  const choice = chooseDate(input);
 
-  const live = claims.filter((claim) => claim.seenInCurrentRun);
-
-  // -------------------------------------------------------------------------
-  // G7 -- absence. Checked first because with nothing observed this run there
-  // is no evidence for any other rule to weigh. Absence changes nothing: the
-  // event keeps its date and its status, however long the silence lasts.
-  // -------------------------------------------------------------------------
-  if (live.length === 0) {
-    return absenceVerdict(claims, published);
+  if (choice.kind === "HOLD") {
+    return finish(input, {
+      action: claims.length === 0 ? "STALE" : "HOLD",
+      rule: choice.rule,
+      reason: choice.reason,
+      supportingOrigins: choice.origins,
+      ...keepShowing(claims, published),
+    });
   }
 
-  const dated = live.filter((claim) => hasDate(claim.date));
-
-  // Claims exist but none states a date (every source says "TBD"/"coming
-  // soon"). Nothing to publish, nothing to dispute -- hold whatever is
-  // already showing.
-  if (dated.length === 0) {
-    return holdVerdict(claims, published, "NONE", "NO_DATED_CLAIMS", []);
+  // A pinned date outranks the rules until they reach the same one, at which
+  // point the pin has nothing left to protect and is released.
+  if (published?.pinned && !isSameDate(published.date, choice.date)) {
+    return finish(input, {
+      action: "HOLD",
+      rule: choice.rule,
+      reason: "PINNED",
+      supportingOrigins: choice.origins,
+      ...keepShowing(claims, published),
+    });
   }
 
-  // -------------------------------------------------------------------------
-  // G4 -- SPECULATIVE tier never publishes a date. Rumour-tier sources exist
-  // to tell us a product is coming at all, which is genuinely useful; they are
-  // simply not allowed to put a number on the calendar. Filtered out here
-  // rather than given a low weight, because a weight is something enough
-  // agreement can overcome and this must not be overcomable.
-  // -------------------------------------------------------------------------
+  const shift = shiftDays(published, choice.date);
+  if (shift > GATE_THRESHOLDS.largeShiftDays) {
+    // The clock carries over while the evidence keeps giving that date (to
+    // within the agreement window); a different date starts its own.
+    const pending = input.pendingMove ?? null;
+    const since =
+      pending && datesAgreeWithin(pending.date, choice.date, GATE_THRESHOLDS.agreementDays) ? pending.since : now;
+    if (calendarDaysBetween(since, now) < GATE_THRESHOLDS.largeShiftHoldDays) {
+      return finish(
+        input,
+        {
+          action: "FLAG",
+          rule: "G6",
+          reason: "LARGE_SHIFT",
+          supportingOrigins: choice.origins,
+          ...keepShowing(claims, published),
+        },
+        { date: choice.date, since, shift, origins: choice.origins },
+      );
+    }
+  }
+
+  const scored = scoreClaims(claims, choice.date);
+  return finish(input, {
+    action: "PUBLISH",
+    rule: choice.rule,
+    reason: choice.reason,
+    date: choice.date,
+    // A released event stays released while its sources keep restating the same
+    // past date, which they do long after a product ships. A date that has moved
+    // to somewhere still in the future is a real slip, so it falls through to
+    // the score and the event stops being "released".
+    status: published?.status === "RELEASED" && isPastDate(choice.date, now) ? "RELEASED" : scored.status,
+    confidence: scored.confidence,
+    supportingOrigins: choice.origins,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Choosing a date
+// ---------------------------------------------------------------------------
+
+function chooseDate(input: GateInput): Choice {
+  const { claims, published, now } = input;
+  const registry = input.origins ?? ORIGINS;
+
+  // G7 -- no source stands behind this event. That changes nothing: not being
+  // listed is not an announcement.
+  if (claims.length === 0) return { kind: "HOLD", rule: "G7", reason: "ABSENT", origins: [] };
+
+  const dated = claims.filter((claim) => hasDate(claim.date));
+  if (dated.length === 0) return { kind: "HOLD", rule: "NONE", reason: "NO_DATED_CLAIMS", origins: [] };
+
+  // G4 -- SPECULATIVE sources tell us a product is coming at all; they never
+  // put a date on the calendar, and never veto one either. Filtered out rather
+  // than given a low weight, because enough agreement can overcome a weight.
   const eligible = dated.filter((claim) => claim.tier !== "SPECULATIVE");
   if (eligible.length === 0) {
-    // A speculative claim may still corroborate (or create) a *dateless*
-    // RUMORED event -- that is the one thing G4 does allow. holdVerdict
-    // already defaults an event with nothing published to RUMORED, which is
-    // exactly that dateless rumour.
-    const verdict = holdVerdict(claims, published, "G4", "SPECULATIVE_ONLY", []);
-    verdict.supportingOrigins = dedupeOrigins(dated.map((claim) => claim.origin));
-    return verdict;
+    return { kind: "HOLD", rule: "G4", reason: "SPECULATIVE_ONLY", origins: uniqueOrigins(dated) };
   }
 
-  // A claim is contradicted when some *other* origin, this run, states a date
-  // outside the agreement window. Speculative claims are excluded from
-  // contradicting: G4 already says rumour tier cannot set a date, and letting
-  // it veto instead would just be the same power wearing a different hat --
-  // one rumour site could then hold a well-corroborated retailer date hostage
-  // indefinitely.
-  const contradictors = eligible;
-  const isContradicted = (claim: ClaimRecord): boolean =>
-    contradictors.some(
-      (other) =>
-        other.origin !== claim.origin && !datesAgreeWithin(other.date, claim.date, GATE_THRESHOLDS.agreementDays),
-    );
-
-  // Surfaced to Apply so the G3 streak counter is zeroed in the database.
-  // Without this, a retailer date that is disputed for six runs and then
-  // briefly un-disputed would publish on the strength of a streak it never
-  // actually held.
-  const streakResets = eligible.filter(isContradicted).map((claim) => claim.origin);
-
-  const proposals: Proposal[] = [];
-
-  // ----- G1: a single OFFICIAL-tier claim is enough. -----
-  for (const claim of eligible) {
-    if (claim.tier === "OFFICIAL") {
-      proposals.push({ rule: "G1", date: claim.date, claims: [claim], tier: claim.tier });
-    }
-  }
-
-  // ----- G2: two independent origins agreeing within the agreement window. -----
-  for (let i = 0; i < eligible.length; i++) {
-    for (let j = i + 1; j < eligible.length; j++) {
-      const a = eligible[i];
-      const b = eligible[j];
-      if (!originsAreIndependent(a.origin, b.origin, registry)) continue;
-      if (!datesAgreeWithin(a.date, b.date, GATE_THRESHOLDS.agreementDays)) continue;
-      // "Published date = the higher-tier claim's": the two agree to within
-      // three days, so this only picks which of two near-identical dates to
-      // show, and the more authoritative source should win that.
-      const preferred = tierRank(a.tier) <= tierRank(b.tier) ? a : b;
-      proposals.push({ rule: "G2", date: preferred.date, claims: [a, b], tier: preferred.tier });
-    }
-  }
-
-  // ----- G3: a lone RETAILER claim, unchanged and unchallenged for long enough. -----
-  for (const claim of eligible) {
-    if (claim.tier !== "RETAILER") continue;
-    if (isContradicted(claim)) continue;
-    if (claim.consecutiveRuns < GATE_THRESHOLDS.retailerCorroborationRuns) continue;
-    proposals.push({ rule: "G3", date: claim.date, claims: [claim], tier: claim.tier });
-  }
-
-  // -------------------------------------------------------------------------
-  // G8 -- a lone claim that lands where the game's own schedule says it should.
-  //
-  // Exists because prerelease dates have no second origin to find. Wikipedia is
-  // the only source that states Magic's or Lorcana's, it is COMMUNITY tier and
-  // alone, so G1/G2/G3 all decline and the event is held -- at TBD, forever,
-  // since a held event that no rule ever endorsed has no date to restate. That
-  // is the gate being right about the wrong question: the claim's problem is
-  // not that it is uncorroborated, it is that the only other party who knows
-  // the answer is the publisher's event schedule, which does not publish a
-  // feed.
-  //
-  // So the schedule corroborates instead. `expectedDates` is computed from the
-  // *published* shelf date for this product -- a date that already got through
-  // this same gate on its own evidence -- plus the game's stated convention, and
-  // a claim agreeing with it has been checked against something genuinely
-  // independent of itself. A mis-parsed cell lands nowhere near the expected
-  // Friday and stays exactly as held as it is today.
-  //
-  // Contradicted claims are excluded on the same reasoning as G3: if another
-  // origin disputes the date, "it matches the usual weekday" is not enough to
-  // settle it, and holding is the conservative answer.
-  // -------------------------------------------------------------------------
-  const expectedDates = input.expectedDates ?? [];
-  if (expectedDates.length > 0) {
-    for (const claim of eligible) {
-      if (isContradicted(claim)) continue;
-      const matchesSchedule = expectedDates.some((expected) =>
-        datesAgreeWithin(expected, claim.date, GATE_THRESHOLDS.agreementDays),
-      );
-      if (!matchesSchedule) continue;
-      proposals.push({ rule: "G8", date: claim.date, claims: [claim], tier: claim.tier });
-    }
-  }
-
-  if (proposals.length === 0) {
-    // Evidence exists but no rule is satisfied. Distinguish "nobody has
-    // corroborated it yet" from "somebody actively disagrees", because those
-    // want different follow-up.
-    const reason: VerdictReason = eligible.some(isContradicted) ? "CONTRADICTED" : "AWAITING_CORROBORATION";
-    return holdVerdict(claims, published, "NONE", reason, streakResets);
-  }
-
-  // -------------------------------------------------------------------------
-  // G5 -- conflict. Every claim participating in a proposal has, on its own,
-  // earned the right to set the date. If two of them disagree by more than the
-  // agreement window, there is no honest way to pick between them: recency
-  // would mean whichever provider happened to run last wins, and tier would
-  // mean a stale official page beats a corrected retailer feed. So the gate
-  // refuses, holds what is already published, and asks a human.
-  //
-  // Note this is scoped to *qualifying* claims. A lone unqualified outlier --
-  // one community site with a wrong date and no corroboration -- does not get
-  // to block an otherwise clean publish; it simply never qualified.
-  // -------------------------------------------------------------------------
-  const qualifying = dedupeClaims(proposals.flatMap((proposal) => proposal.claims));
-  const widestGap = widestGapDays(qualifying);
-  if (widestGap !== null && widestGap > GATE_THRESHOLDS.agreementDays) {
-    return flagVerdict(claims, published, "G5", "CONFLICT", "CONFLICT", {
-      proposedDate: null,
-      gapDays: widestGap,
-      streakResets,
-    });
-  }
-
-  const winner = pickProposal(proposals);
-
-  // -------------------------------------------------------------------------
-  // G6 -- large shift. Fires even when every origin agrees, which is the whole
-  // point: unanimous agreement on a date fourteen days from the one we were
-  // showing is exactly what an identity mix-up looks like (two products merged
-  // into one event), and it is also what a real but unannounced delay looks
-  // like. Both deserve a human glance before the calendar moves.
-  // -------------------------------------------------------------------------
-  //
-  // The one thing that is not a shift: an event showing a window ("Q4 2026") or a
-  // range that now gets an exact date *inside* it. That is the window doing its
-  // job -- being narrowed -- and measuring it from the window's first day would
-  // call a 10-16 date in an Oct-Dec quarter a 15-day move. It held Lorcana's
-  // Hyperia City prerelease at "Q4" behind a review item while the exact date sat
-  // unpublished.
-  const narrowsPublishedWindow = published !== null && isWithinPublished(published.date, winner.date);
-  const shift = published && !narrowsPublishedWindow ? dateGapDays(published.date, winner.date) : null;
-  if (shift !== null && shift > GATE_THRESHOLDS.largeShiftDays) {
-    return flagVerdict(claims, published, "G6", "LARGE_SHIFT", "LARGE_SHIFT", {
-      proposedDate: winner.date,
-      gapDays: shift,
-      streakResets,
-    });
-  }
-
-  const supportingOrigins = dedupeOrigins(winner.claims.map((claim) => claim.origin));
-  const scored = scoreClaims(claims, winner.date);
-  const { confidence } = scored;
-  // A released event stays released while its sources keep restating the same
-  // past date. Sources go on listing a product long after it ships (the
-  // providers read 90 days back), so without this every such run would score it
-  // CONFIRMED again, the lifecycle pass (releaseLifecycle.ts) would flip it back
-  // to RELEASED, and each night's diff would look like a status change and fire a
-  // follower alert. A date that has moved somewhere still in the future is a real
-  // slip, so it falls through to the score and the event stops being "released".
-  const status =
-    published?.status === "RELEASED" && isPastDate(winner.date, now) ? ("RELEASED" as const) : scored.status;
-  return {
-    action: "PUBLISH",
-    rule: winner.rule,
-    reason: reasonForRule(winner.rule),
-    date: winner.date,
-    status,
-    confidence,
-    review: null,
-    streakResets,
-    supportingOrigins,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Rule G7's body, split out only for readability.
-// ---------------------------------------------------------------------------
-
-/**
- * Nobody reported the event this run, so nothing about it changes.
- *
- * This used to mark an upcoming event CANCELLED after 14 days of silence. But
- * a run hears nothing from a source whose page is simply unchanged
- * (NOT_MODIFIED), blocked, or unparseable, so official pages that sat still for
- * two weeks had their correct dates cancelled: Digimon ST-25, ST-26 and the
- * BT-27 prerelease on 2026-10-22, and Maze of Machines on 2026-11-20.
- *
- * Even a source that was read and no longer lists a product has not said it was
- * cancelled. That takes an announcement, never an inference made here.
- */
-function absenceVerdict(claims: ClaimRecord[], published: PublishedState | null): Verdict {
-  const { confidence, status: derivedStatus } = scoreClaims(claims, published?.date ?? null);
-  return {
-    action: "STALE",
-    rule: "G7",
-    reason: "ABSENT",
-    date: published?.date ?? null,
-    status: published?.status ?? derivedStatus,
-    confidence,
-    review: null,
-    streakResets: [],
-    supportingOrigins: [],
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Verdict constructors
-// ---------------------------------------------------------------------------
-
-/** Hold the currently published value with no review item: the gate is simply not persuaded yet. */
-function holdVerdict(
-  claims: ClaimRecord[],
-  published: PublishedState | null,
-  rule: GateRule,
-  reason: VerdictReason,
-  streakResets: Origin[],
-): Verdict {
-  const { confidence } = scoreClaims(claims, published?.date ?? null);
-  return {
-    action: "HOLD",
+  const publish = (rule: GateRule, reason: VerdictReason, claim: ClaimRecord): Choice => ({
+    kind: "PUBLISH",
     rule,
     reason,
-    date: published?.date ?? null,
-    status: published?.status ?? "RUMORED",
-    confidence,
-    review: null,
-    streakResets,
-    supportingOrigins: [],
+    date: claim.date,
+    origins: uniqueOrigins(eligible.filter((other) => agree(other, claim))),
+  });
+  const heldLongEnough = (claim: ClaimRecord) =>
+    claim.tier === "RETAILER" && calendarDaysBetween(claim.heldSince, now) >= GATE_THRESHOLDS.retailerHoldDays;
+
+  // ----- G1: an official date, whatever anyone else says. -----
+  const official = eligible.filter((claim) => claim.tier === "OFFICIAL");
+  if (official.length > 0) {
+    const leaders = bestSupported(official, eligible, registry);
+    const settled = commonGround(leaders);
+    if (settled.length > 0) return publish("G1", "OFFICIAL_SINGLE", preferred(settled));
+    // Two publishers disagreeing with equal support. No game has two official
+    // origins today; if one ever does, the date showing stays, and failing that
+    // the longest-standing one is used.
+    if (published?.date) return { kind: "HOLD", rule: "G5", reason: "CONFLICT", origins: [] };
+    return publish("G1", "OFFICIAL_SINGLE", preferred(leaders));
+  }
+
+  const leaders = bestSupported(eligible, eligible, registry);
+  const settled = commonGround(leaders);
+  const support = independentSupport(leaders[0], eligible, registry);
+
+  // ----- G2: more independent sources agree on this date than on any other. -----
+  if (settled.length > 0 && support >= 2) {
+    // The sources behind it agree to within three days, so this only picks
+    // which of their near-identical dates to show.
+    const backers = eligible.filter((claim) => settled.some((leader) => agree(leader, claim)));
+    return publish("G2", "INDEPENDENT_AGREEMENT", preferred(backers));
+  }
+
+  // ----- G5: a tie. Keep what is showing; otherwise the retailer's date. -----
+  if (settled.length === 0) {
+    if (published?.date) return { kind: "HOLD", rule: "G5", reason: "CONFLICT", origins: [] };
+    const retailer = leaders.filter(heldLongEnough);
+    if (retailer.length > 0) return publish("G3", "RETAILER_STREAK", preferred(retailer));
+    return { kind: "HOLD", rule: "NONE", reason: "CONTRADICTED", origins: [] };
+  }
+
+  // ----- One source alone. -----
+  // G8 -- it states a date the game's own schedule independently predicts, so it
+  // has been checked against something other than itself. Prerelease dates need
+  // this: often only one community source states them at all.
+  const onSchedule = settled.filter((claim) =>
+    (input.expectedDates ?? []).some((expected) =>
+      datesAgreeWithin(expected, claim.date, GATE_THRESHOLDS.agreementDays),
+    ),
+  );
+  if (onSchedule.length > 0) return publish("G8", "SCHEDULE_CORROBORATED", preferred(onSchedule));
+
+  // G3 -- a retailer's date that has stopped moving.
+  const retailer = settled.filter(heldLongEnough);
+  if (retailer.length > 0) return publish("G3", "RETAILER_STREAK", preferred(retailer));
+
+  return { kind: "HOLD", rule: "NONE", reason: "AWAITING_CORROBORATION", origins: [] };
+}
+
+function agree(a: ClaimRecord, b: ClaimRecord): boolean {
+  return datesAgreeWithin(a.date, b.date, GATE_THRESHOLDS.agreementDays);
+}
+
+/**
+ * Whether two claims cannot both be right. A quarter and a day inside it can:
+ * one is only vaguer, so it neither disputes the day nor counts as agreeing.
+ */
+function disagree(a: ClaimRecord, b: ClaimRecord): boolean {
+  return !agree(a, b) && !oneDateContainsOther(a.date, b.date);
+}
+
+/**
+ * How many independent sources give this claim's date. Origins that share an
+ * ancestor count once: a mirror agreeing with its own source is one source with
+ * two URLs. Lineages are chains, so picking greedily finds the largest set.
+ */
+function independentSupport(claim: ClaimRecord, claims: ClaimRecord[], registry: OriginRegistry): number {
+  const counted: Origin[] = [];
+  for (const other of claims) {
+    if (!agree(claim, other)) continue;
+    if (counted.every((origin) => originsAreIndependent(origin, other.origin, registry))) counted.push(other.origin);
+  }
+  return counted.length;
+}
+
+/** The candidates whose date has the most independent support among all claims. */
+function bestSupported(candidates: ClaimRecord[], claims: ClaimRecord[], registry: OriginRegistry): ClaimRecord[] {
+  const support = candidates.map((claim) => independentSupport(claim, claims, registry));
+  const most = Math.max(...support);
+  return candidates.filter((_, index) => support[index] === most);
+}
+
+/** The leaders that no other leader disagrees with. Empty means a tie between different dates. */
+function commonGround(leaders: ClaimRecord[]): ClaimRecord[] {
+  return leaders.filter((leader) => leaders.every((other) => !disagree(leader, other)));
+}
+
+/**
+ * Picks one claim among several that do not disagree: an exact day over a span,
+ * then the higher tier, then the longest-standing. The last two comparisons
+ * exist only so the same inputs always give the same answer.
+ */
+function preferred(claims: ClaimRecord[]): ClaimRecord {
+  return [...claims].sort(
+    (a, b) =>
+      Number(a.date.kind !== "EXACT") - Number(b.date.kind !== "EXACT") ||
+      tierRank(a.tier) - tierRank(b.tier) ||
+      a.heldSince.getTime() - b.heldSince.getTime() ||
+      a.origin.localeCompare(b.origin) ||
+      JSON.stringify(serializeDate(a.date)).localeCompare(JSON.stringify(serializeDate(b.date))),
+  )[0];
+}
+
+function uniqueOrigins(claims: ClaimRecord[]): Origin[] {
+  return [...new Set(claims.map((claim) => claim.origin))];
+}
+
+/**
+ * How far this date is from the one showing, or 0 when one only narrows the
+ * other. An event showing "Q4 2026" that gets a day inside the quarter has not
+ * moved, and measuring from the quarter's first day would call 16 October a
+ * 15-day move. The same goes for a retailer's day giving way to an official
+ * month that contains it.
+ */
+function shiftDays(published: PublishedState | null, date: CandidateDate): number {
+  if (!published?.date) return 0;
+  if (oneDateContainsOther(published.date, date)) return 0;
+  return dateGapDays(published.date, date) ?? 0;
+}
+
+// ---------------------------------------------------------------------------
+// Keeping what is showing
+// ---------------------------------------------------------------------------
+
+function keepShowing(
+  claims: ClaimRecord[],
+  published: PublishedState | null,
+): Pick<Verdict, "date" | "status" | "confidence"> {
+  const date = published?.date ?? null;
+  return {
+    date,
+    status: published?.status === "CANCELLED" ? repairedStatus(claims, date) : (published?.status ?? "RUMORED"),
+    confidence: scoreClaims(claims, date).confidence,
   };
 }
 
 /**
- * Hold the currently published value *and* open a review item. FLAG is a
- * strictly stronger HOLD: the difference is that somebody is expected to look
- * at it, and until they do the event keeps showing what it showed before.
+ * The status of an event wrongly marked CANCELLED. The rule that inferred
+ * cancellations from silence is gone, and nothing records an official
+ * announcement, so every CANCELLED found here came from that rule. If a
+ * standing claim still supports the date, the event goes back to what its
+ * evidence says; otherwise it is only a rumour.
  */
-function flagVerdict(
-  claims: ClaimRecord[],
-  published: PublishedState | null,
-  rule: GateRule,
-  reason: VerdictReason,
-  reviewReason: "CONFLICT" | "LARGE_SHIFT",
-  extra: { proposedDate: CandidateDate | null; gapDays: number | null; streakResets: Origin[] },
+function repairedStatus(claims: ClaimRecord[], date: CandidateDate | null): ReleaseStatus {
+  const supporting = claims.filter(
+    (claim) => claim.tier !== "SPECULATIVE" && datesAgreeWithin(claim.date, date, GATE_THRESHOLDS.agreementDays),
+  );
+  return supporting.length > 0 ? scoreClaims(claims, date).status : "RUMORED";
+}
+
+// ---------------------------------------------------------------------------
+// Issues: what admins are told and the decision log records
+// ---------------------------------------------------------------------------
+
+type PendingShift = { date: CandidateDate; since: Date; shift: number; origins: Origin[] };
+
+function finish(
+  input: GateInput,
+  verdict: Omit<Verdict, "issues" | "releasePin">,
+  pending: PendingShift | null = null,
 ): Verdict {
-  const { confidence } = scoreClaims(claims, published?.date ?? null);
-  const detail: ReviewDetail = {
+  const { published } = input;
+  return {
+    ...verdict,
+    releasePin: verdict.action === "PUBLISH" && published?.pinned === true,
+    issues: findIssues(input, verdict, pending),
+  };
+}
+
+function findIssues(
+  input: GateInput,
+  verdict: Pick<Verdict, "action" | "date" | "supportingOrigins">,
+  pending: PendingShift | null,
+): ReviewIssue[] {
+  const { claims, published, now } = input;
+  const issues: ReviewIssue[] = [];
+  const detail = (extra: Partial<ReviewDetail>): ReviewDetail => ({
     publishedDate: serializeDate(published?.date ?? null),
-    proposedDate: serializeDate(extra.proposedDate),
-    gapDays: extra.gapDays,
+    proposedDate: null,
+    gapDays: null,
     claims: claims.map((claim) => ({
       origin: claim.origin,
       tier: claim.tier,
       date: serializeDate(claim.date) ?? { kind: "TBD" },
-      consecutiveRuns: claim.consecutiveRuns,
+      heldDays: calendarDaysBetween(claim.heldSince, now),
       seenInCurrentRun: claim.seenInCurrentRun,
       lastSeenAt: claim.lastSeenAt.toISOString(),
       ...(claim.url ? { url: claim.url } : {}),
     })),
-  };
+    ...extra,
+  });
 
-  return {
-    action: "FLAG",
-    rule,
-    reason,
-    date: published?.date ?? null,
-    status: published?.status ?? "RUMORED",
-    confidence,
-    review: { reason: reviewReason, detail },
-    streakResets: extra.streakResets,
-    supportingOrigins: [],
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function reasonForRule(rule: Proposal["rule"]): VerdictReason {
-  switch (rule) {
-    case "G1":
-      return "OFFICIAL_SINGLE";
-    case "G2":
-      return "INDEPENDENT_AGREEMENT";
-    case "G3":
-      return "RETAILER_STREAK";
-    case "G8":
-      return "SCHEDULE_CORROBORATED";
+  if (pending) {
+    const applies = new Date(pending.since.getTime() + GATE_THRESHOLDS.largeShiftHoldDays * MS_PER_DAY);
+    issues.push({
+      reason: "LARGE_SHIFT",
+      summary:
+        `${pending.origins.join(", ")} moved it from ${describeDate(published?.date ?? null)} to ` +
+        `${describeDate(pending.date)}. Applies on ${isoDay(applies)} if the evidence still says so.`,
+      detail: detail({
+        proposedDate: serializeDate(pending.date),
+        gapDays: pending.shift,
+        pendingSince: pending.since.toISOString(),
+      }),
+    });
   }
-}
 
-// G8 sits above G3 because it is a stronger statement: a date checked against
-// the game's own convention has been corroborated by something, whereas a G3
-// date has only failed to change for seven runs. Ordering is only ever
-// consulted after G5 has established that the surviving proposals agree to
-// within three days, so this picks which near-identical date to show and
-// which rule name to record -- never who wins a dispute.
-const RULE_PRIORITY: Record<Proposal["rule"], number> = { G1: 0, G2: 1, G8: 2, G3: 3 };
-
-/**
- * Picks between surviving proposals. Only reached once G5 has established that
- * they all agree to within the agreement window, so this is choosing which of
- * several near-identical dates to display, never resolving a dispute.
- *
- * Ordering is total and deterministic -- rule strength, then tier, then the
- * claim that has held still longest, then origin key alphabetically. The last
- * tiebreak exists purely so the same inputs always produce the same output on
- * replay; nothing about it is meaningful.
- */
-function pickProposal(proposals: Proposal[]): Proposal {
-  return [...proposals].sort((a, b) => {
-    const byRule = RULE_PRIORITY[a.rule] - RULE_PRIORITY[b.rule];
-    if (byRule !== 0) return byRule;
-    const byTier = tierRank(a.tier) - tierRank(b.tier);
-    if (byTier !== 0) return byTier;
-    const byRuns = maxRuns(b.claims) - maxRuns(a.claims);
-    if (byRuns !== 0) return byRuns;
-    return sortKey(a).localeCompare(sortKey(b));
-  })[0];
-}
-
-function maxRuns(claims: ClaimRecord[]): number {
-  return claims.reduce((max, claim) => Math.max(max, claim.consecutiveRuns), 0);
-}
-
-function sortKey(proposal: Proposal): string {
-  return [...proposal.claims.map((claim) => claim.origin)].sort().join("|");
-}
-
-function dedupeClaims(claims: ClaimRecord[]): ClaimRecord[] {
-  const seen = new Set<ClaimRecord>();
-  const out: ClaimRecord[] = [];
-  for (const claim of claims) {
-    if (seen.has(claim)) continue;
-    seen.add(claim);
-    out.push(claim);
-  }
-  return out;
-}
-
-function dedupeOrigins(origins: Origin[]): Origin[] {
-  return [...new Set(origins)];
-}
-
-/** Whether `date` is an EXACT day falling inside a published WINDOW or RANGE. */
-function isWithinPublished(published: CandidateDate | null, date: CandidateDate): boolean {
-  if (!published || date.kind !== "EXACT") return false;
-  if (published.kind !== "WINDOW" && published.kind !== "RANGE") return false;
-  return date.date.getTime() >= published.start.getTime() && date.date.getTime() <= published.end.getTime();
-}
-
-/** Largest pairwise distance among a set of claims' dates, or null when fewer than two carry one. */
-function widestGapDays(claims: ClaimRecord[]): number | null {
-  let widest: number | null = null;
-  for (let i = 0; i < claims.length; i++) {
-    for (let j = i + 1; j < claims.length; j++) {
-      const gap = dateGapDays(claims[i].date, claims[j].date);
-      if (gap === null) continue;
-      if (widest === null || gap > widest) widest = gap;
+  // Only while the release is ahead of us. Nobody needs to hear that two sites
+  // remember a past date differently.
+  const disputed = claims.filter((claim) => claim.tier !== "SPECULATIVE" && hasDate(claim.date));
+  const upcoming = verdict.date
+    ? !isOver(verdict.date, now)
+    : disputed.some((claim) => !isOver(claim.date, now));
+  if (upcoming) {
+    let widest: number | null = null;
+    for (const a of disputed) {
+      for (const b of disputed) {
+        if (disagree(a, b)) widest = Math.max(widest ?? 0, dateGapDays(a.date, b.date) ?? 0);
+      }
+    }
+    if (widest !== null) {
+      const says = disputed.map((claim) => `${claim.origin} says ${describeDate(claim.date)}`).join("; ");
+      issues.push({
+        reason: "CONFLICT",
+        summary: `${says}. Showing ${describeDate(verdict.date)}, ${whyShown(verdict)}.`,
+        detail: detail({ publishedDate: serializeDate(verdict.date), gapDays: widest }),
+      });
     }
   }
-  return widest;
+
+  // Not on the release day itself: official "upcoming" pages drop a product
+  // the day it ships.
+  const removedFrom = input.removedFrom ?? [];
+  const lastDay = lastDayOf(verdict.date);
+  if (removedFrom.length > 0 && lastDay !== null && lastDay > now) {
+    issues.push({
+      reason: "REMOVED_FROM_OFFICIAL",
+      summary:
+        `${removedFrom.join(", ")} no longer lists it. It may have been cancelled, but nobody has said so; ` +
+        `still showing ${describeDate(verdict.date)}.`,
+      detail: detail({}),
+    });
+  }
+
+  return issues;
 }
+
+function whyShown(verdict: Pick<Verdict, "action" | "date" | "supportingOrigins">): string {
+  if (verdict.action === "PUBLISH") return `from ${verdict.supportingOrigins.join(", ")}`;
+  return verdict.date ? "the date it already had" : "because no date has enough support yet";
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function isoDay(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function describeDate(date: CandidateDate | null): string {
+  if (!date || date.kind === "TBD") return "no date";
+  return date.kind === "EXACT" ? isoDay(date.date) : `${isoDay(date.start)} to ${isoDay(date.end)}`;
+}
+
+/** Whether a date's last day is over. Unlike isPastDate this counts windows, because it decides noise, not status. */
+function isOver(date: CandidateDate, now: Date): boolean {
+  const lastDay = lastDayOf(date);
+  return lastDay !== null && lastDay.getTime() + MS_PER_DAY <= now.getTime();
+}
+
+function lastDayOf(date: CandidateDate | null): Date | null {
+  if (!date || date.kind === "TBD") return null;
+  return date.kind === "EXACT" ? date.date : date.end;
+}
+
+// ---------------------------------------------------------------------------
+// Status and confidence
+// ---------------------------------------------------------------------------
 
 /**
  * Confidence and the CONFIRMED/ANNOUNCED/RUMORED label, via ./confidence's
- * noisy-OR scoring.
+ * noisy-OR scoring of the standing claims against the settled date.
  *
- * Dispositions are derived here rather than stored, against whichever date the
- * verdict settled on, and using the gate's own agreement window (3 days) --
- * inside the gate, "agrees with the published date" has to mean the same thing
- * everywhere or the score would quietly disagree with the rule that produced
- * it.
- *
- * The returned status is only ever used for a PUBLISH verdict; every other
- * verdict holds the status the event already had. This is the boundary that
- * keeps confidence out of the visibility decision.
+ * Confidence is a display signal only: it never decides which date is shown.
  */
 function scoreClaims(
   claims: ClaimRecord[],

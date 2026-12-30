@@ -1,0 +1,104 @@
+import * as ingestRepo from "@/data/ingest/ingestRepo";
+import { logEvent } from "@/lib/logger";
+import { dispatchAdminAlarm, type AdminAlarm } from "@/lib/notifications/dispatch";
+import { runProviderFreshnessAlarmPass, type FreshnessAlarmResult } from "./freshness";
+import type { RunDiffChange } from "./types";
+
+/**
+ * Tells admins what an ingest run decided: at most one message per run, each
+ * issue once when it starts and once when it ends.
+ *
+ * Nothing in the message needs an answer. What is still unannounced is read from
+ * the decision log rather than from the run in hand, so a run that died before
+ * this pass, or a replay (which sends nothing), leaves its news for the next one.
+ */
+
+export type AlertItem = Awaited<ReturnType<typeof ingestRepo.getUnannouncedReviewItems>>[number];
+
+export type AlertInput = {
+  items: AlertItem[];
+  /** Releases marked cancelled this run, by name. */
+  cancelled: string[];
+  freshness: Pick<FreshnessAlarmResult, "alarmLines" | "recovered">;
+};
+
+/** Discord cuts a message at 2,000 characters, so a busy night lists the first few of each kind and counts the rest. */
+const MAX_LINES_PER_SECTION = 10;
+
+const TITLES: Record<string, { started: string; ended: string }> = {
+  LARGE_SHIFT: { started: "Big date moves, waiting 3 days", ended: "Big date moves, settled" },
+  CONFLICT: { started: "New date conflicts", ended: "Date conflicts over" },
+  REMOVED_FROM_OFFICIAL: {
+    started: "Gone from the official page (possible cancellation)",
+    ended: "Gone from the official page, over",
+  },
+};
+const OTHER_TITLE = { started: "Other issues", ended: "Other issues, closed" };
+
+function nameOf(item: AlertItem): string {
+  const type = item.eventType === "SHELF" ? "" : `, ${item.eventType.toLowerCase()}`;
+  const region = item.eventRegion === "GLOBAL" ? "" : `, ${item.eventRegion}`;
+  return `${item.productSetName} (${item.gameName}${type}${region})`;
+}
+
+/** Pure: the message for one run, or null when there is nothing to say. */
+export function buildAdminAlert({ items, cancelled, freshness }: AlertInput): AdminAlarm | null {
+  const sections: { title: string; lines: string[] }[] = [{ title: "Marked cancelled", lines: cancelled }];
+
+  for (const reason of ["REMOVED_FROM_OFFICIAL", "LARGE_SHIFT", "CONFLICT", null]) {
+    const ofReason = items.filter((item) => (reason ? item.reason === reason : !(item.reason in TITLES)));
+    const titles = reason ? TITLES[reason] : OTHER_TITLE;
+    sections.push({
+      title: titles.started,
+      lines: ofReason
+        .filter((item) => item.resolvedAt === null)
+        .map((item) => `${nameOf(item)}: ${item.summary ?? "no details recorded"}`),
+    });
+    sections.push({
+      title: titles.ended,
+      lines: ofReason
+        .filter((item) => item.resolvedAt !== null)
+        .map((item) => `${nameOf(item)}: ${item.resolvedNote ?? "ended"}`),
+    });
+  }
+  sections.push({ title: "Sources that can't be read", lines: freshness.alarmLines });
+  sections.push({ title: "Sources working again", lines: freshness.recovered });
+
+  const filled = sections.filter((section) => section.lines.length > 0);
+  if (filled.length === 0) return null;
+
+  const count = filled.reduce((sum, section) => sum + section.lines.length, 0);
+  return {
+    subject: `Release Watcher: ${count} ingest ${count === 1 ? "update" : "updates"}`,
+    body: [
+      ...filled.flatMap(({ title, lines }) => [
+        `${title} (${lines.length}):`,
+        ...lines.slice(0, MAX_LINES_PER_SECTION).map((line) => `- ${line}`),
+        ...(lines.length > MAX_LINES_PER_SECTION ? [`- and ${lines.length - MAX_LINES_PER_SECTION} more`] : []),
+        "",
+      ]),
+      "Nothing needs a decision. Details are in the admin Decisions tab.",
+    ].join("\n"),
+  };
+}
+
+export async function runAdminAlertPass(params: { now: Date; changes: RunDiffChange[] }): Promise<AdminAlarm | null> {
+  const { now, changes } = params;
+  const freshness = await runProviderFreshnessAlarmPass({ now, notify: false });
+  const items = await ingestRepo.getUnannouncedReviewItems();
+  const cancelledIds = changes
+    .filter((change) => change.statusAfter === "CANCELLED" && change.statusBefore !== "CANCELLED")
+    .map((change) => change.releaseEventId);
+  const cancelled = (await ingestRepo.getChangeContextForEvents(cancelledIds)).map(
+    (context) => `${context.productSetName} (${context.gameName})`,
+  );
+
+  const alert = buildAdminAlert({ items, cancelled, freshness });
+  if (alert) await dispatchAdminAlarm(alert);
+  await ingestRepo.markReviewItemsAnnounced(
+    items.map((item) => ({ id: item.id, ended: item.resolvedAt !== null })),
+    now,
+  );
+  logEvent({ action: "ingest.adminAlertPass", outcome: "success", announced: items.length, sent: alert !== null });
+  return alert;
+}

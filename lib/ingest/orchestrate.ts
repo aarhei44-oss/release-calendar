@@ -9,10 +9,10 @@ import type {
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { logEvent } from "@/lib/logger";
 import { dispatchScanChangeNotifications } from "@/lib/notifications/dispatch";
-import { applyVerdicts, type ApplyItem, type ClaimWrite } from "./apply";
-import { buildClaimRecords } from "./claims";
+import { runAdminAlertPass } from "./alerts";
+import { applyVerdicts, type ApplyItem, type OpenReviewItem } from "./apply";
+import { buildStandingClaims, type OriginReads } from "./claims";
 import { derivePrereleaseEvents } from "./derivePrereleases";
-import { runProviderFreshnessAlarmPass } from "./freshness";
 import { evaluateGate } from "./gate";
 import { collectAmbiguousCodes, normalizeSetCode, resolveSetIdentity } from "./identity";
 import { normalizePayload, normalizeRun } from "./normalize";
@@ -24,9 +24,10 @@ import type { FetchContext, Provider } from "./providers/types";
 import {
   ORIGINS,
   type Candidate,
+  deserializeDate,
   type CandidateDate,
-  type ClaimRecord,
   type Origin,
+  type PendingMove,
   type RawPayloadRecord,
   type ResolvedCandidate,
   type RunDiffChange,
@@ -42,7 +43,14 @@ import {
  * back five stages over an old run with the network unplugged.
  */
 
-const LOCK_TTL_MS = 10 * 60 * 1000;
+export const LOCK_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Every run, retry and replay takes this one lock, whatever its scope. A
+ * one-game run and a full one touch the same providers and events, so letting
+ * them overlap would let each judge a half-written version of the other.
+ */
+export const LOCK_SCOPE_KEY = "global";
 
 /**
  * Historically the *same* job name the now-retired v1 crawler used, so the
@@ -54,7 +62,7 @@ const LOCK_TTL_MS = 10 * 60 * 1000;
  * renamed post-cutover: it's just a string key into JobLock, and renaming it
  * would only risk a stale lock row under the old name outliving a deploy.
  */
-const JOB_NAME = "crawler";
+export const JOB_NAME = "crawler";
 
 const FETCH_CONCURRENCY = 4;
 
@@ -178,9 +186,8 @@ export type StartIngestResult =
 export async function startIngest(params: RunIngestParams): Promise<StartIngestResult> {
   const start = Date.now();
   const { scopeType, scopeId } = params.scope;
-  const lockScopeKey = scopeType === "INSTALL" && scopeId ? scopeId : "global";
 
-  const lock = await ingestRepo.acquireJobLock(JOB_NAME, lockScopeKey, LOCK_TTL_MS);
+  const lock = await ingestRepo.acquireJobLock(JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS);
   if (!lock) {
     logEvent({
       action: "ingest.runIngest",
@@ -190,14 +197,14 @@ export async function startIngest(params: RunIngestParams): Promise<StartIngestR
       durationMs: Date.now() - start,
       outcome: "skipped",
     });
-    return { started: false, reason: "a scan is already running for this scope" };
+    return { started: false, reason: "a scan is already running" };
   }
 
   const scanRun = await ingestRepo.createIngestRun({ scopeType, scopeId, trigger: params.trigger });
   return {
     started: true,
     scanRunId: scanRun.id,
-    completed: executeIngest(params, scanRun.id, lockScopeKey, start),
+    completed: executeIngest(params, scanRun.id, lock.ownerId, start),
   };
 }
 
@@ -211,7 +218,7 @@ export async function runIngest(params: RunIngestParams): Promise<IngestResult> 
 async function executeIngest(
   params: RunIngestParams,
   scanRunId: string,
-  lockScopeKey: string,
+  lockOwnerId: string,
   start: number,
 ): Promise<IngestResult> {
   const now = params.now ?? new Date();
@@ -241,20 +248,20 @@ async function executeIngest(
     // successes have already been applied, and marking the whole run FAILED
     // would both discard that fact and invite an operator to re-run the
     // providers that worked. retryRun exists precisely to repair the rest.
+    // A run where *every* provider failed learned nothing, so it is a failure,
+    // and must not move the public "last checked" time.
     await ingestRepo.finalizeIngestRun(scanRunId, {
-      status: "SUCCEEDED",
+      status: (await everyProviderFailed(scanRunId)) ? "FAILED" : "SUCCEEDED",
       totals: totals as unknown as Prisma.InputJsonValue,
     });
 
-    // ---- Freshness alarms. ----
+    // ---- Admin alerts: at most one message per run. ----
     // Runs after finalize, and swallows its own errors, because it is
-    // observability rather than pipeline work: a calendar that has quietly
-    // stopped updating is the failure this checks for, and a notification
-    // transport failing must never turn a run that produced good data into a
-    // FAILED one. See lib/ingest/freshness.ts.
-    await runProviderFreshnessAlarmPass({ now }).catch((error) => {
+    // observability rather than pipeline work: a notification transport failing
+    // must never turn a run that produced good data into a FAILED one.
+    await runAdminAlertPass({ now, changes: diffChanges }).catch((error) => {
       logEvent({
-        action: "ingest.freshnessAlarmPass",
+        action: "ingest.adminAlertPass",
         scanRunId,
         outcome: "error",
         error: error instanceof Error ? error.message : String(error),
@@ -313,8 +320,14 @@ async function executeIngest(
     });
     throw error;
   } finally {
-    await ingestRepo.releaseJobLock(JOB_NAME, lockScopeKey);
+    await ingestRepo.releaseJobLock(JOB_NAME, LOCK_SCOPE_KEY, lockOwnerId);
   }
+}
+
+/** Whether no provider in this run produced anything usable: each one either failed to fetch or would not parse. */
+export async function everyProviderFailed(scanRunId: string): Promise<boolean> {
+  const runs = await ingestRepo.getProviderRuns(scanRunId);
+  return runs.length > 0 && runs.every((run) => run.status === "FAILED" || run.status === "DEGRADED");
 }
 
 // ---------------------------------------------------------------------------
@@ -453,14 +466,42 @@ export async function runStagesFromPayloads(params: {
     status: "OK",
   }));
 
+  // Payloads stored on an earlier run that some install has yet to read with
+  // today's parser. Read now, exactly as if they had just arrived.
+  const reads = await ingestRepo.getProviderReads(installs.map((install) => install.id));
+  let unread = await loadUnreadPayloads({ installs, reads, fetched: payloads, providerKeys: params.providerKeys });
+
   // ---- Stage 2: Normalize ----
   const { candidates, errors, candidatesByProvider } = normalizeRun(payloads, getProvider);
+  const fetchedNow = new Set(candidatesByProvider.keys());
+  for (const { payload, installs: readers } of unread) {
+    const reread = normalizeRun([payload], getProvider);
+    const games = new Set(readers.map((install) => install.package.slug));
+    candidates.push(...reread.candidates.filter((candidate) => games.has(candidate.game)));
+    errors.push(...reread.errors);
+    for (const key of reread.candidatesByProvider.keys()) candidatesByProvider.set(key, reread.candidates.length);
+  }
+  const fallbacks = await loadLastReadablePayloads({
+    installs,
+    reads,
+    parsed: new Set(candidatesByProvider.keys()),
+    providerKeys: params.providerKeys,
+  });
+  for (const { entry, candidates: found } of fallbacks) {
+    // In place of the page that wouldn't parse, which must stay unread.
+    unread = [...unread.filter((other) => other.provider.key !== entry.provider.key), entry];
+    candidates.push(...found);
+    candidatesByProvider.set(entry.provider.key, found.length);
+  }
   totals.candidates = candidates.length;
   totals.parseErrors = errors.length;
+  const alreadyFailed = new Set(await ingestRepo.getFailedProviderKeys(scanRunId));
   for (const error of errors) {
     logEvent({ action: "ingest.normalize", scanRunId, providerKey: error.providerKey, path: error.path, outcome: "error", error: error.message });
     // A provider whose payload would not parse is degraded, not failed: its
-    // bytes are on disk, so a fixed parser can replay them.
+    // bytes are on disk, so a fixed parser can replay them. If tonight's fetch
+    // failed as well, FAILED stays on record so a retry still fetches it.
+    if (alreadyFailed.has(error.providerKey)) continue;
     await ingestRepo
       .recordProviderRun({
         scanRunId,
@@ -480,6 +521,7 @@ export async function runStagesFromPayloads(params: {
   // empty body, or errored (handled above via DEGRADED's own 0), so its row is
   // correctly left alone rather than overwritten with a stale zero.
   for (const [providerKey, count] of candidatesByProvider) {
+    if (!fetchedNow.has(providerKey)) continue; // re-read from an earlier run's payload
     await ingestRepo.updateProviderRunCandidateCount({ scanRunId, providerKey, candidates: count }).catch(() => {
       totals.errors += 1;
     });
@@ -496,7 +538,6 @@ export async function runStagesFromPayloads(params: {
   });
 
   const items: ApplyItem[] = [];
-  const touchedEventIds = new Set<string>();
   const installIds = installs.map((install) => install.id);
 
   // Shelf dates as they stand going into this run, so gate rule G8 has an
@@ -505,70 +546,100 @@ export async function runStagesFromPayloads(params: {
   // are gated shelf-first.
   const shelfAnchors = await loadShelfAnchors(installIds);
 
-  // ---- Stages 3 & 4, per install: Identity then Gate ----
+  // ---- Stage 3, per install: Identity ----
+  const work: GateWork[] = [];
+  const readsByInstall = new Map<string, InstallReads>();
   for (const install of installs) {
     const forInstall = candidates.filter((candidate) => candidate.game === install.package.slug);
+    readsByInstall.set(
+      install.id,
+      summarizeReads({
+        install,
+        reads,
+        payloads,
+        unread,
+        parsed: new Set(candidatesByProvider.keys()),
+        originsWithCandidates: new Set(forInstall.map((candidate) => candidate.origin)),
+      }),
+    );
     if (forInstall.length === 0) continue;
 
     const resolved = await resolveInstallCandidates(install.id, forInstall, totals);
-
-    for (const group of orderGroupsShelfFirst(groupResolvedCandidates(resolved))) {
-      try {
-        // Only PRERELEASE groups get expected dates, and only where the game
-        // publishes a schedule; everywhere else this is empty and G8 is inert.
-        const expectedDates =
-          group.type === "PRERELEASE"
-            ? expectedDatesForAnchor(install.package.slug, shelfAnchors.get(anchorKey(group.productSetId, group.region)))
-            : [];
-
-        const item = await gateGroup(group, now, expectedDates);
-        touchedEventIds.add(item.releaseEventId);
-        items.push(item);
-
-        // A shelf verdict reached this run supersedes the stored anchor for any
-        // prerelease group still to come. Without this, a set whose street date
-        // is confirmed for the first time today would not get its prerelease
-        // until tomorrow's run, purely because the two were read in the wrong
-        // order. (A manually overridden event is the one case this can be ahead
-        // of the database, since Apply declines to move its date -- the
-        // derivation pass re-reads the real rows afterwards and settles it.)
-        if (group.type === "SHELF") {
-          const stored = shelfAnchors.get(anchorKey(group.productSetId, group.region));
-          shelfAnchors.set(anchorKey(group.productSetId, group.region), {
-            status: item.verdict.status,
-            date: item.verdict.date,
-            // The verdict changes a date, never what kind of product this is. A set
-            // created in this very run has no stored anchor, so ask the database.
-            product: stored?.product ?? (await ingestRepo.getPrereleaseProduct(group.productSetId)) ?? { code: null, name: null },
-          });
-        }
-      } catch (error) {
-        totals.errors += 1;
-        logEvent({
-          action: "ingest.gateGroup",
-          scanRunId,
-          productSetId: group.productSetId,
-          outcome: "error",
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
+    for (const group of groupResolvedCandidates(resolved).values()) work.push({ install, group });
   }
 
-  // ---- Stage 4b: the absence sweep. ----
-  // Events this run said nothing about go through rule G7, which keeps their
-  // date and status, so the run diff records every tracked event.
-  const trackedEvents = await ingestRepo.getIngestTrackedEvents(installIds);
-  for (const event of trackedEvents) {
-    if (touchedEventIds.has(event.id)) continue;
+  // Every other live event is judged too, on the claims that still stand. That
+  // is what keeps an official date in place on a night its page didn't change,
+  // and lets a big move be applied once it has stood long enough.
+  const installById = new Map(installs.map((install) => [install.id, install]));
+  const mentioned = new Set(
+    work.map(({ group }) => eventGroupKey(group.productSetId, group.type, group.region)),
+  );
+  for (const event of await ingestRepo.getIngestTrackedEvents(installIds)) {
+    const install = installById.get(event.productSet.tcgProfileInstallId);
+    if (!install) continue;
+    const { productSetId, type, region } = event;
+    // A mentioned key is judged through findOrCreateReleaseEvent, which picks
+    // its oldest event. Any second event on the same key is judged by its id.
+    const covered = mentioned.has(eventGroupKey(productSetId, type, region));
+    work.push({ install, group: { productSetId, type, region, entries: [] }, eventId: event.id, onlyIfUnseen: covered });
+  }
+
+  // ---- Stage 4: Gate ----
+  const openItems = new Map<string, OpenReviewItem[]>();
+  for (const item of await ingestRepo.getOpenReviewItems(installIds)) {
+    openItems.set(item.releaseEventId, [...(openItems.get(item.releaseEventId) ?? []), item]);
+  }
+
+  const failedInstallIds = new Set<string>();
+  const seenEventIds = new Set<string>();
+  const failedKeys = new Set<string>();
+  for (const { install, group, eventId, onlyIfUnseen } of orderShelfFirst(work)) {
+    const key = eventGroupKey(group.productSetId, group.type, group.region);
+    // An event whose own group failed is left as it is, not judged without its claims.
+    if (onlyIfUnseen && eventId && (seenEventIds.has(eventId) || failedKeys.has(key))) continue;
     try {
-      items.push(await gateAbsentEvent(event.id, event.productSetId, now));
+      // Only PRERELEASE groups get expected dates, and only where the game
+      // publishes a schedule; everywhere else this is empty and G8 is inert.
+      const expectedDates =
+        group.type === "PRERELEASE"
+          ? expectedDatesForAnchor(install.package.slug, shelfAnchors.get(anchorKey(group.productSetId, group.region)))
+          : [];
+
+      const item = await gateGroup({
+        group,
+        eventId,
+        now,
+        expectedDates,
+        reads: readsByInstall.get(install.id)?.byOrigin ?? new Map(),
+        openItems,
+      });
+      seenEventIds.add(item.releaseEventId);
+      items.push(item);
+
+      // A shelf verdict reached this run supersedes the stored anchor for any
+      // prerelease group still to come. Without this, a set whose street date
+      // is confirmed for the first time today would not get its prerelease
+      // until tomorrow's run, purely because the two were read in the wrong
+      // order.
+      if (group.type === "SHELF") {
+        const stored = shelfAnchors.get(anchorKey(group.productSetId, group.region));
+        shelfAnchors.set(anchorKey(group.productSetId, group.region), {
+          status: item.verdict.status,
+          date: item.verdict.date,
+          // The verdict changes a date, never what kind of product this is. A set
+          // created in this very run has no stored anchor, so ask the database.
+          product: stored?.product ?? (await ingestRepo.getPrereleaseProduct(group.productSetId)) ?? { code: null, name: null },
+        });
+      }
     } catch (error) {
       totals.errors += 1;
+      failedInstallIds.add(install.id);
+      failedKeys.add(key);
       logEvent({
-        action: "ingest.gateAbsent",
+        action: "ingest.gateGroup",
         scanRunId,
-        releaseEventId: event.id,
+        productSetId: group.productSetId,
         outcome: "error",
         error: error instanceof Error ? error.message : String(error),
       });
@@ -584,6 +655,35 @@ export async function runStagesFromPayloads(params: {
   totals.claimsWritten = applied.claimsWritten;
   totals.reviewItemsOpened = applied.reviewItemsOpened;
   totals.errors += applied.errors;
+
+  // ---- Record what was read. ----
+  // Last, and only for installs where everything was written: from here on this
+  // run's claims are the standing ones and the earlier ones are superseded. An
+  // install with an error keeps its old standing claims, and reads the same
+  // payload again next run.
+  for (const install of installs) {
+    if (failedInstallIds.has(install.id) || applied.errors > 0) continue;
+    const { readNow, byOrigin } = readsByInstall.get(install.id)!;
+    if (readNow.length === 0) continue;
+    await ingestRepo.deleteUnrestatedClaims({
+      scanRunId,
+      tcgProfileInstallId: install.id,
+      origins: [...byOrigin].filter(([, origin]) => origin.readNow).map(([origin]) => origin),
+      restated: new Set(
+        items.flatMap((item) => item.claims.map((claim) => `${claim.origin}\0${item.releaseEventId}`)),
+      ),
+    });
+    for (const { provider, payloadRunId } of readNow) {
+      await ingestRepo.recordProviderRead({
+        providerKey: provider.key,
+        tcgProfileInstallId: install.id,
+        scanRunId,
+        payloadRunId,
+        parserVersion: parserVersionOf(provider),
+        readAt: now,
+      });
+    }
+  }
 
   // ---- Stage 5b: derived prereleases. ----
   // After Apply, deliberately: it restates dates the gate has just settled, so
@@ -608,7 +708,150 @@ export async function runStagesFromPayloads(params: {
   totals.eventsReleased = lifecycle.released.length;
   totals.errors += lifecycle.errors;
 
-  return { ...totals, diffChanges: applied.diff.changes, releasedEvents: lifecycle.released };
+  // Repairing a wrong cancellation is not news, and neither is the repaired
+  // event then turning out to have shipped.
+  const repaired = new Set(
+    applied.diff.changes.filter((change) => change.statusBefore === "CANCELLED").map((change) => change.releaseEventId),
+  );
+  return {
+    ...totals,
+    diffChanges: applied.diff.changes,
+    releasedEvents: lifecycle.released.filter((event) => !repaired.has(event.id)),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// What was read, and whose claims stand
+// ---------------------------------------------------------------------------
+
+type ProviderReadRow = Awaited<ReturnType<typeof ingestRepo.getProviderReads>>[number];
+type UnreadPayload = { provider: Provider; payload: RawPayloadRecord; installs: InstallForScan[] };
+
+export function parserVersionOf(provider: Provider): number {
+  return provider.parserVersion ?? 1;
+}
+
+/**
+ * Finds stored payloads that some install has not read with the current parser,
+ * for providers that returned nothing new this run.
+ *
+ * R1 says an unchanged page is not reprocessed, and it isn't: a payload is read
+ * once per install and parser version. This covers what that leaves out -- a
+ * parser fix, a game enabled since, a one-game run that fetched a page all
+ * games share, and a run that died between storing a payload and using it.
+ */
+async function loadUnreadPayloads(params: {
+  installs: InstallForScan[];
+  reads: ProviderReadRow[];
+  fetched: RawPayloadRecord[];
+  providerKeys?: string[];
+}): Promise<UnreadPayload[]> {
+  const { installs, reads, providerKeys } = params;
+  if (installs.length === 0) return [];
+  const fetched = new Set(params.fetched.filter((row) => row.body.length > 0).map((row) => row.providerKey));
+  const unread: UnreadPayload[] = [];
+
+  for (const provider of providersForGames(installs.map((install) => install.package.slug))) {
+    if (fetched.has(provider.key)) continue;
+    if (providerKeys && providerKeys.length > 0 && !providerKeys.includes(provider.key)) continue;
+    const ref = await ingestRepo.getLatestStoredPayloadRef(provider.key);
+    if (!ref) continue;
+    const readers = installs.filter((install) => {
+      if (!provider.games.includes(install.package.slug)) return false;
+      const read = reads.find((row) => row.providerKey === provider.key && row.tcgProfileInstallId === install.id);
+      return !read || read.payloadRunId !== ref.scanRunId || read.parserVersion !== parserVersionOf(provider);
+    });
+    if (readers.length === 0) continue;
+    const row = await ingestRepo.getLatestStoredPayload(provider.key);
+    if (row) unread.push({ provider, payload: { ...row, status: "OK" }, installs: readers });
+  }
+  return unread;
+}
+
+/** How many stored payloads to try before accepting that a provider has no readable last word. */
+const READABLE_PAYLOAD_LOOKBACK = 10;
+
+/**
+ * For a provider that has never been recorded as read for some install and
+ * whose current page can't be parsed: its newest stored payload that can be.
+ *
+ * What a page said before it broke still stands, and normally the claims of the
+ * last read carry that. Without a read on record there is nothing to carry it,
+ * so a page that broke just before reads were first recorded would lose its
+ * official dates. The page still counts as unreadable: its error is reported,
+ * and it is tried again every run.
+ */
+async function loadLastReadablePayloads(params: {
+  installs: InstallForScan[];
+  reads: ProviderReadRow[];
+  parsed: Set<string>;
+  providerKeys?: string[];
+}): Promise<{ entry: UnreadPayload; candidates: Candidate[] }[]> {
+  const { installs, reads, parsed, providerKeys } = params;
+  const found: { entry: UnreadPayload; candidates: Candidate[] }[] = [];
+
+  for (const provider of providersForGames(installs.map((install) => install.package.slug))) {
+    if (parsed.has(provider.key)) continue;
+    if (providerKeys && providerKeys.length > 0 && !providerKeys.includes(provider.key)) continue;
+    const readers = installs.filter(
+      (install) =>
+        provider.games.includes(install.package.slug) &&
+        !reads.some((row) => row.providerKey === provider.key && row.tcgProfileInstallId === install.id),
+    );
+    if (readers.length === 0) continue;
+
+    const games = new Set(readers.map((install) => install.package.slug));
+    for (const { id } of await ingestRepo.listStoredPayloadRefs(provider.key, READABLE_PAYLOAD_LOOKBACK)) {
+      const row = await ingestRepo.getStoredPayload(id);
+      if (!row) continue;
+      const payload: RawPayloadRecord = { ...row, status: "OK" };
+      const candidates = normalizeRun([payload], getProvider).candidates.filter((c) => games.has(c.game));
+      if (candidates.length === 0) continue;
+      found.push({ entry: { provider, payload, installs: readers }, candidates });
+      break;
+    }
+  }
+  return found;
+}
+
+type InstallReads = {
+  /** Providers successfully read for this install in this pass, and the run whose payload each came from. */
+  readNow: { provider: Provider; payloadRunId: string }[];
+  byOrigin: Map<Origin, OriginReads>;
+};
+
+function summarizeReads(params: {
+  install: InstallForScan;
+  reads: ProviderReadRow[];
+  payloads: RawPayloadRecord[];
+  unread: UnreadPayload[];
+  parsed: Set<string>;
+  originsWithCandidates: Set<Origin>;
+}): InstallReads {
+  const { install, reads, payloads, unread, parsed, originsWithCandidates } = params;
+  const result: InstallReads = { readNow: [], byOrigin: new Map() };
+
+  for (const provider of providersForGames([install.package.slug])) {
+    const last = reads.find((row) => row.providerKey === provider.key && row.tcgProfileInstallId === install.id);
+    const fresh = payloads.find((row) => row.providerKey === provider.key && row.body.length > 0);
+    const stored = unread.find((entry) => entry.provider.key === provider.key && entry.installs.includes(install));
+    // Both exist only when tonight's page wouldn't parse and an older one stood in.
+    const payloadRunId = stored?.payload.scanRunId ?? fresh?.scanRunId;
+    // A page that parses but yields nothing at all for this game is a page that
+    // changed shape, not a publisher dropping its whole line-up. Treated as not
+    // read, so its earlier claims stand and it is tried again next run.
+    const readNow =
+      payloadRunId !== undefined && parsed.has(provider.key) && originsWithCandidates.has(provider.origin);
+    if (readNow) result.readNow.push({ provider, payloadRunId });
+    if (!readNow && !last) continue;
+
+    const origin = result.byOrigin.get(provider.origin) ?? { readNow: false, standingRunIds: [], previousRunIds: [] };
+    if (readNow) origin.readNow = true;
+    else if (last) origin.standingRunIds.push(last.scanRunId);
+    if (last) origin.previousRunIds.push(last.scanRunId);
+    result.byOrigin.set(provider.origin, origin);
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -647,21 +890,23 @@ function expectedDatesForAnchor(game: string, anchor: ShelfAnchor | undefined): 
   return expectedPrereleaseDates(game, anchor.date, anchor.product);
 }
 
+/** One event to judge: candidates read this run, or (with `eventId`) a stored event none of them mentioned. */
+type GateWork = {
+  install: InstallForScan;
+  group: EventGroup;
+  eventId?: string;
+  /** Skip if a candidate group turned out to be about this very event. */
+  onlyIfUnseen?: boolean;
+};
+
 /**
- * Groups in gate order: SHELF first, everything else after.
- *
- * Only the relative order of SHELF against the rest matters (a prerelease group
- * is checked against its product's shelf verdict), so this is a stable
- * partition rather than a sort -- two prerelease groups keep whatever order
- * grouping gave them, which keeps a replay deterministic.
+ * SHELF first, everything else after, and within each the events this run read
+ * about first. Only SHELF against the rest matters for the answer (a prerelease
+ * is checked against its product's shelf verdict), so this is a stable partition
+ * rather than a sort, which keeps a replay deterministic.
  */
-function orderGroupsShelfFirst(groups: Map<string, EventGroup>): EventGroup[] {
-  const shelf: EventGroup[] = [];
-  const rest: EventGroup[] = [];
-  for (const group of groups.values()) {
-    (group.type === "SHELF" ? shelf : rest).push(group);
-  }
-  return [...shelf, ...rest];
+function orderShelfFirst(work: GateWork[]): GateWork[] {
+  return [...work.filter(({ group }) => group.type === "SHELF"), ...work.filter(({ group }) => group.type !== "SHELF")];
 }
 
 /**
@@ -713,9 +958,9 @@ async function notifyOfReleases(released: ReleasedEvent[]): Promise<void> {
  *
  * This exists because enrichment was, until now, a passenger on the claim
  * pipeline, and the two have completely different needs. A conditional GET that
- * comes back NOT_MODIFIED correctly skips Normalize onwards -- last run's
- * *claims* still stand, so re-asserting them would be noise, and re-counting
- * them would let a provider build a G3 streak by sitting still. But a set's
+ * comes back NOT_MODIFIED correctly skips Normalize onwards -- its earlier
+ * *claims* still stand (lib/ingest/claims.ts), so there is nothing to restate.
+ * But a set's
  * artwork is not a claim. Nobody disagrees about it, nothing expires, and
  * "unchanged upstream" says nothing at all about whether our own column is
  * still null.
@@ -1000,54 +1245,83 @@ export function groupResolvedCandidates(resolved: ResolvedCandidate[]): Map<stri
 }
 
 /**
- * Stage 4 for one (productSet, type, region): assemble claims, run the gate,
- * package the result for Apply.
+ * Stage 4 for one event: work out what every source currently says about it,
+ * run the gate, package the result for Apply.
  *
  * `expectedDates` is the schedule check gate rule G8 weighs (empty for
  * everything but a prerelease group in a game that has one).
  */
-async function gateGroup(group: EventGroup, now: Date, expectedDates: CandidateDate[] = []): Promise<ApplyItem> {
-  const { event, created } = await ingestRepo.findOrCreateReleaseEvent({
-    productSetId: group.productSetId,
-    type: group.type,
-    region: group.region,
-  });
+async function gateGroup(params: {
+  group: EventGroup;
+  /** The event itself, when no candidate mentioned it. */
+  eventId?: string;
+  now: Date;
+  expectedDates: CandidateDate[];
+  reads: Map<Origin, OriginReads>;
+  openItems: Map<string, OpenReviewItem[]>;
+}): Promise<ApplyItem> {
+  const { group, now, expectedDates, reads } = params;
+  let releaseEventId = params.eventId;
+  let created = false;
+  if (!releaseEventId) {
+    const found = await ingestRepo.findOrCreateReleaseEvent({
+      productSetId: group.productSetId,
+      type: group.type,
+      region: group.region,
+    });
+    releaseEventId = found.event.id;
+    created = found.created;
+  }
 
   // A row created moments ago has published nothing, so it must reach the gate
   // as `null` rather than as its own freshly written state. Reading it back
   // instead is what let a single unqualified claim publish a date on sight:
   // the row was seeded from that claim, getPublishedState handed the seed back
   // as "what this event already shows", and a HOLD dutifully restated it.
-  const before = created ? null : await ingestRepo.getPublishedState(event.id);
-  const history = await ingestRepo.getClaimHistoryForEvent(event.id);
+  const before = created ? null : await ingestRepo.getPublishedState(releaseEventId);
+  const history = created ? [] : await ingestRepo.getClaimHistoryForEvent(releaseEventId);
 
-  const observed = group.entries.map((entry) => ({
-    origin: entry.origin,
-    tier: entry.tier,
-    date: entry.date,
-    url: entry.url ?? "",
-  }));
+  const { claims, removedFrom } = buildStandingClaims({
+    history,
+    observed: group.entries.map((entry) => ({
+      origin: entry.origin,
+      tier: entry.tier,
+      date: entry.date,
+      url: entry.url ?? "",
+    })),
+    reads,
+    now,
+  });
+  const openItems = params.openItems.get(releaseEventId) ?? [];
+  const verdict = evaluateGate({
+    now,
+    claims,
+    published: before,
+    expectedDates,
+    pendingMove: pendingMoveFrom(openItems),
+    removedFrom,
+  });
 
-  const claims: ClaimRecord[] = buildClaimRecords({ history, observed, now });
-  const verdict = evaluateGate({ now, claims, published: before, expectedDates });
-
-  const claimWrites: ClaimWrite[] = group.entries.map((entry) => ({
-    origin: entry.origin,
-    tier: entry.tier,
-    date: entry.date,
-    url: entry.url ?? "",
-  }));
-
-  return { releaseEventId: event.id, productSetId: group.productSetId, before, verdict, claims: claimWrites };
+  return {
+    releaseEventId,
+    productSetId: group.productSetId,
+    before,
+    verdict,
+    openItems,
+    claims: claims
+      .filter((claim) => claim.seenInCurrentRun)
+      .map(({ origin, tier, date, url, heldSince }) => ({ origin, tier, date, url: url ?? "", heldSince })),
+  };
 }
 
-/** Stage 4 for an event nobody mentioned this run -- the G7 path. No claims are written, by definition. */
-async function gateAbsentEvent(releaseEventId: string, productSetId: string, now: Date): Promise<ApplyItem> {
-  const before = await ingestRepo.getPublishedState(releaseEventId);
-  const history = await ingestRepo.getClaimHistoryForEvent(releaseEventId);
-  const claims = buildClaimRecords({ history, observed: [], now });
-  const verdict = evaluateGate({ now, claims, published: before });
-  return { releaseEventId, productSetId, before, verdict, claims: [] };
+/** The big move already waiting on an event, read back from its open decision-log row. */
+function pendingMoveFrom(openItems: OpenReviewItem[]): PendingMove | null {
+  const item = openItems.find((open) => open.reason === "LARGE_SHIFT");
+  if (!item) return null;
+  const detail = ingestRepo.reviewDetailOf(item.detail);
+  const date = deserializeDate(detail.proposedDate ?? null);
+  // Rows from before the wait existed carry no start of their own.
+  return date ? { date, since: detail.pendingSince ? new Date(detail.pendingSince) : item.createdAt } : null;
 }
 
 function tierFor(origin: Origin) {

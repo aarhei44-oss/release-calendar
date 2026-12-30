@@ -133,13 +133,14 @@ enum ReviewReason {
   LARGE_SHIFT
   NEW_UNCORROBORATED
   ANOMALY
+  /// An upcoming product its publisher's page listed and no longer does.
+  REMOVED_FROM_OFFICIAL
 }
 
 /// What the gate decided to do with an event this run. PUBLISH writes the new
-/// date; HOLD leaves the currently published value alone with no review item;
-/// FLAG also holds but additionally opens a ReviewItem; STALE records that the
-/// supporting claims were absent this run (and, past the absence threshold,
-/// cancels the event -- never deletes it).
+/// date; HOLD leaves the currently published value alone; FLAG holds a move of
+/// more than 14 days until it has stood for 3; STALE records that no source
+/// stands behind the event any more, which changes neither its date nor status.
 enum VerdictAction {
   PUBLISH
   HOLD
@@ -181,6 +182,7 @@ model TcgProfileInstall {
   scanRuns        ScanRun[]
   subscriptions   Subscription[]
   newsFeedSources NewsFeedSource[]
+  providerReads   ProviderRead[]
 
   @@index([packageId])
 }
@@ -320,6 +322,11 @@ model SourceClaim {
   dateExact               DateTime?
   dateStart               DateTime?
   dateEnd                 DateTime?
+  /// Set when the claim's date is a WINDOW, whose bounds are in dateStart/dateEnd.
+  windowGranularity       WindowGranularity?
+  /// When this origin started saying this same date without interruption. Null
+  /// on claims from before the column existed (see lib/ingest/claims.ts).
+  heldSince               DateTime?
   lastVerifiedAt          DateTime?
   raw                     Json?
   movedFromReleaseEventId String?
@@ -490,9 +497,10 @@ model RunDiff {
   createdAt DateTime @default(now())
 }
 
-/// A gate decision that needs a human. Created by FLAG verdicts (G5/G6); the
-/// event keeps its previously published value until this is resolved, so an
-/// open ReviewItem is a hold, not just a notification.
+/// The log of what the gate decided about disputed or doubtful dates, and why.
+/// Nothing waits on a person: an open row (resolvedAt null) is a situation that
+/// still holds -- a conflict, a big move serving its three days, a product gone
+/// from its official page -- and the pipeline closes it when it ends.
 model ReviewItem {
   id             String       @id @default(cuid())
   releaseEventId String
@@ -505,14 +513,43 @@ model ReviewItem {
   summary        String?
   resolvedAt     DateTime?
   resolvedNote   String?
+  /// When admins were told this started and ended. Null means not yet told, so
+  /// each is sent once however many times a run is replayed (lib/ingest/alerts.ts).
+  startNotifiedAt DateTime?
+  endNotifiedAt  DateTime?
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
   releaseEvent ReleaseEvent @relation(fields: [releaseEventId], references: [id], onDelete: Cascade)
 
-  // The review queue is "everything still open", so resolvedAt leads.
+  // Every run reads "everything still open", so resolvedAt leads.
   @@index([resolvedAt])
   @@index([releaseEventId])
+}
+
+/// The last time each provider was successfully read for each install. A claim
+/// is *standing* -- still counts as that source's word -- when it was written by
+/// `scanRunId` (lib/ingest/claims.ts). Per install because a one-game run reads
+/// a multi-game provider for that game only.
+model ProviderRead {
+  id                  String   @id @default(cuid())
+  providerKey         String
+  tcgProfileInstallId String
+  /// The run that wrote this read's claims.
+  scanRunId           String
+  /// The run whose stored payload was read. Differs from scanRunId when a
+  /// stored payload was read again after a parser change.
+  payloadRunId        String
+  /// Provider.parserVersion at the time; a different one triggers a re-read.
+  parserVersion       Int
+  readAt              DateTime
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  install TcgProfileInstall @relation(fields: [tcgProfileInstallId], references: [id], onDelete: Cascade)
+
+  @@unique([providerKey, tcgProfileInstallId])
+  @@index([tcgProfileInstallId])
 }
 
 /// Last-seen ETag per provider, so a conditional GET survives across runs.
@@ -538,10 +575,9 @@ model ProviderEtag {
 /// This table exists for exactly one reason: idempotency. "Provider X has not
 /// returned data for 48 hours" is true on every run for the whole length of an
 /// outage, so alarming off the condition alone would mail an admin once per
-/// run for days and train them to ignore it. `notifiedAt` is the "do not
-/// repeat until" stamp and `clearedAt` records the recovery, so an ongoing
-/// outage alarms once (then at most once per repeat window) and a recovery is
-/// itself a distinct, visible event.
+/// run for days and train them to ignore it. `notifiedAt` records that they were
+/// told and `clearedAt` records the recovery, so an outage is announced once
+/// when it starts and once when it ends.
 ///
 /// One row per provider, reused across episodes rather than appended to: the
 /// question the System tab and the alarm pass both ask is "is this provider

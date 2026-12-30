@@ -73,7 +73,7 @@ function makeProvider(params: {
 }
 
 // Both OFFICIAL, so each region publishes on G1 the first time it is seen and
-// the test is about region alone rather than about corroboration streaks.
+// the test is about region alone rather than about corroboration.
 const globalProvider = makeProvider({
   key: "region-test-global",
   origin: "pokemon-official",
@@ -205,9 +205,9 @@ describe("groupResolvedCandidates", () => {
     expect(groups.size).toBe(4);
   });
 
-  it("never lets two regions' claims reach the gate together, so G5 cannot fire on them", () => {
+  it("never lets two regions' claims reach the gate together, so they cannot conflict", () => {
     // Stated as the gate would see it. Fused, these two claims are 98 days apart
-    // and both OFFICIAL, so both qualify and G5 flags the event. Split by
+    // and both OFFICIAL, so they are a conflict and only one can show. Split by
     // region, each side publishes cleanly under G1 -- and no amount of tuning
     // the gate could have produced that, because the fused question has no right
     // answer.
@@ -215,7 +215,7 @@ describe("groupResolvedCandidates", () => {
       origin: "pokemon-official",
       tier: "OFFICIAL",
       date: { kind: "EXACT", date: new Date("2026-11-06T00:00:00.000Z") },
-      consecutiveRuns: 1,
+      heldSince: NOW,
       seenInCurrentRun: true,
       lastSeenAt: NOW,
     };
@@ -225,15 +225,15 @@ describe("groupResolvedCandidates", () => {
       date: { kind: "EXACT", date: new Date("2026-07-31T00:00:00.000Z") },
     };
 
-    const fused = evaluateGate({ now: NOW, claims: [globalClaim, jpClaim], published: null });
-    expect(fused.action).toBe("FLAG");
-    expect(fused.rule).toBe("G5");
+    const fused = evaluateGate({ now: new Date("2026-06-01T00:00:00.000Z"), claims: [globalClaim, jpClaim], published: null });
+    expect(fused.issues.map((issue) => issue.reason)).toEqual(["CONFLICT"]);
 
     for (const claim of [globalClaim, jpClaim]) {
       const verdict = evaluateGate({ now: NOW, claims: [claim], published: null });
       expect(verdict.action).toBe("PUBLISH");
       expect(verdict.rule).toBe("G1");
       expect(verdict.date).toEqual(claim.date);
+      expect(verdict.issues).toEqual([]);
     }
   });
 });
@@ -282,7 +282,7 @@ describe("findOrCreateReleaseEvent scopes by region", () => {
     expect(event.dateType).toBe("TBD");
     expect(event.dateExact).toBeNull();
     // And it has no published state for the gate to hold onto.
-    expect(await ingestRepo.getPublishedState(event.id)).toEqual({ date: null, status: "RUMORED" });
+    expect(await ingestRepo.getPublishedState(event.id)).toEqual({ date: null, status: "RUMORED", pinned: false });
   });
 });
 

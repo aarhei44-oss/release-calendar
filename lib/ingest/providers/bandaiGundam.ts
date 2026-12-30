@@ -16,7 +16,7 @@ import type { FetchContext, Provider } from "./types";
  *
  * Gundam's second origin and its first OFFICIAL one, for exactly the reasons
  * set out at the top of bandaiOnePiece.ts: without it the game has tcgcsv alone
- * and every date has to wait out gate rule G3's seven-run retailer streak, where
+ * and every date has to wait out gate rule G3's seven-day hold, where
  * an OFFICIAL claim publishes under G1 on first sight.
  *
  * English site only. That was a modelling limit through phases 2 and 3 -- a
@@ -139,6 +139,7 @@ export const bandaiGundamProvider: Provider = {
   origin: "bandai-official",
   tier: "OFFICIAL",
   games: [GAME],
+  parserVersion: 1,
   fetch: (ctx: FetchContext) => fetchPublisherPages(PROVIDER_KEY, GUNDAM_PAGES, ctx),
   parse: parseGundam,
 };

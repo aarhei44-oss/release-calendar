@@ -7,8 +7,8 @@ import type { FetchContext, Provider } from "./types";
  *
  * Pokémon's second independent origin. Before this provider the game had only
  * tcgcsv, which means gate rule G2 (two independent origins agreeing) could
- * never fire for a Pokémon set and every date had to wait out G3's seven-run
- * retailer streak. Bulbapedia is declared in ORIGINS as deriving from
+ * never fire for a Pokémon set and every date had to wait out G3's seven-day
+ * hold. Bulbapedia is declared in ORIGINS as deriving from
  * pokemon-official (its tables are transcribed from The Pokémon Company's
  * announcements) but as independent of Wikipedia, so Pokémon now has three
  * mutually independent origins: tcgplayer, wikipedia and bulbapedia.
@@ -87,6 +87,7 @@ export const bulbapediaProvider: Provider = {
   origin: "bulbapedia",
   tier: "COMMUNITY",
   games: ["pokemon-tcg"],
+  parserVersion: 1,
   fetch: (ctx: FetchContext) => fetchWikiPages(PROVIDER_KEY, BULBAPEDIA_PAGES, ctx),
   parse: (payload: RawPayloadRecord): Candidate[] =>
     parseWikiPayload({ providerKey: PROVIDER_KEY, origin: "bulbapedia", specs: BULBAPEDIA_PAGES, payload }),

@@ -1,4 +1,3 @@
-import type { Prisma } from "@/app/generated/prisma/client";
 import type { SourceDisposition, SourceTier } from "@/app/generated/prisma/client";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { logEvent } from "@/lib/logger";
@@ -6,11 +5,13 @@ import { GATE_THRESHOLDS } from "./gate";
 import {
   datesAgreeWithin,
   hasDate,
+  deserializeDate,
   serializeDate,
   type CandidateDate,
   type Origin,
   type PublishedState,
   type RunDiff,
+  type ReviewIssue,
   type RunDiffChange,
   type Verdict,
 } from "./types";
@@ -38,7 +39,12 @@ export type ClaimWrite = {
   url: string;
   host?: string;
   confidenceWeight?: number;
+  /** When this origin started saying this date (lib/ingest/claims.ts). */
+  heldSince: Date;
 };
+
+/** An open decision-log row, as much of it as Apply needs. */
+export type OpenReviewItem = Awaited<ReturnType<typeof ingestRepo.getOpenReviewItems>>[number];
 
 export type ApplyItem = {
   releaseEventId: string;
@@ -46,8 +52,10 @@ export type ApplyItem = {
   /** What the event showed before this run, for the diff. Null for an event created this run. */
   before: PublishedState | null;
   verdict: Verdict;
-  /** The claims observed this run. Empty for a G7 (absence) verdict, which is exactly why it fired. */
+  /** The claims read this run. Empty when no page read this run mentioned the event. */
   claims: ClaimWrite[];
+  /** Decision-log rows already open for this event. Any the verdict no longer reports has ended. */
+  openItems: OpenReviewItem[];
 };
 
 export type ApplyResult = {
@@ -61,10 +69,15 @@ export type ApplyResult = {
   diff: RunDiff;
 };
 
-/** The slice of ingestRepo Apply uses; narrowed so a test fake only has to provide these five. */
+/** The slice of ingestRepo Apply uses; narrowed so a test fake only has to provide these. */
 export type ApplyDeps = Pick<
   typeof ingestRepo,
-  "upsertIngestClaim" | "applyVerdictToEvent" | "openReviewItem" | "saveRunDiff"
+  | "upsertIngestClaim"
+  | "applyVerdictToEvent"
+  | "openReviewItem"
+  | "updateReviewItem"
+  | "closeReviewItem"
+  | "saveRunDiff"
 >;
 
 const DEFAULT_CONFIDENCE_WEIGHT = 0.8;
@@ -133,6 +146,7 @@ async function applyOne(
       url: claim.url,
       host: claim.host ?? safeHostname(claim.url),
       date: claim.date,
+      heldSince: claim.heldSince,
       now,
     });
     result.claimsWritten += 1;
@@ -143,19 +157,13 @@ async function applyOne(
     date: verdict.date,
     status: verdict.status,
     confidence: verdict.confidence,
-    // An absence verdict must not refresh the freshness stamp: nobody reported
-    // this event, so it was not seen.
+    // Only a page read this run refreshes the freshness stamp. A claim standing
+    // from an earlier one still counts as evidence, but was not seen again.
     lastSeenAt: item.claims.length > 0 ? now : null,
+    releasePin: verdict.releasePin,
   });
 
-  if (verdict.review) {
-    await deps.openReviewItem({
-      releaseEventId: item.releaseEventId,
-      reason: verdict.review.reason,
-      detail: verdict.review.detail as unknown as Prisma.InputJsonValue,
-    });
-    result.reviewItemsOpened += 1;
-  }
+  await syncDecisionLog(now, item, deps, result);
 
   switch (verdict.action) {
     case "PUBLISH":
@@ -169,12 +177,63 @@ async function applyOne(
       break;
     case "STALE":
       // Note what is *not* here: no delete, no archive, no soft-delete. A
-      // STALE verdict keeps the event's date and status (gate rule G7).
+      // STALE verdict keeps the event as it is (gate rule G7).
       result.stale += 1;
       break;
   }
 
   result.diff.changes.push(toDiffChange(item));
+}
+
+/**
+ * Brings the event's open log rows in line with the issues the verdict reports:
+ * a new issue opens a row, a continuing one refreshes its row, and one that is
+ * gone closes it with what became of it. Replaying changes nothing, because the
+ * second pass finds the rows the first one left.
+ */
+async function syncDecisionLog(now: Date, item: ApplyItem, deps: ApplyDeps, result: ApplyResult): Promise<void> {
+  const remaining = [...item.openItems];
+  for (const issue of item.verdict.issues) {
+    const index = remaining.findIndex((open) => isSameIssue(open, issue));
+    if (index >= 0) {
+      const [open] = remaining.splice(index, 1);
+      await deps.updateReviewItem(open.id, issue);
+      continue;
+    }
+    await deps.openReviewItem({ releaseEventId: item.releaseEventId, issue, now });
+    result.reviewItemsOpened += 1;
+  }
+  for (const open of remaining) {
+    await deps.closeReviewItem({ id: open.id, note: closingNote(open, item.verdict), now });
+  }
+}
+
+/** A big move to a different date is a different issue; every other reason has one row per event. */
+function isSameIssue(open: OpenReviewItem, issue: ReviewIssue): boolean {
+  if (open.reason !== issue.reason) return false;
+  if (open.reason !== "LARGE_SHIFT") return true;
+  return datesAgreeWithin(
+    deserializeDate(ingestRepo.reviewDetailOf(open.detail).proposedDate ?? null),
+    deserializeDate(issue.detail.proposedDate),
+    GATE_THRESHOLDS.agreementDays,
+  );
+}
+
+function closingNote(open: OpenReviewItem, verdict: Verdict): string {
+  switch (open.reason) {
+    case "LARGE_SHIFT": {
+      const proposed = deserializeDate(ingestRepo.reviewDetailOf(open.detail).proposedDate ?? null);
+      return verdict.action === "PUBLISH" && datesAgreeWithin(proposed, verdict.date, GATE_THRESHOLDS.agreementDays)
+        ? "Applied: the evidence still gave the new date after 3 days."
+        : "Dropped: the evidence no longer gives that date.";
+    }
+    case "CONFLICT":
+      return "Ended: the sources no longer disagree, or the date has passed.";
+    case "REMOVED_FROM_OFFICIAL":
+      return "Ended: the official source lists it again, or the date has passed.";
+    default:
+      return "Closed: nothing waits for a decision any more.";
+  }
 }
 
 /**

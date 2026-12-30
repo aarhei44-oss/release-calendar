@@ -4,7 +4,7 @@ import { useState, type KeyboardEvent } from "react";
 import { ProfilesTab } from "./ProfilesTab";
 import { UsersTab } from "./UsersTab";
 import { SystemTab } from "./SystemTab";
-import { ReviewTab } from "./ReviewTab";
+import { DecisionLogTab } from "./DecisionLogTab";
 import { TrafficTab } from "./TrafficTab";
 import type {
   listPackagesWithInstalls,
@@ -12,12 +12,12 @@ import type {
   listIngestRunHealth,
   listProviderHealth,
   getLastScheduledRun,
-  listReviewQueue,
+  listDecisionLog,
   listNewsSourceHealth,
   getTrafficReport,
 } from "./actions";
 
-type AdminTab = "profiles" | "users" | "system" | "review" | "traffic";
+type AdminTab = "profiles" | "users" | "system" | "decisions" | "traffic";
 
 /** Split out of the component body so the Date.now() read isn't an inline impure call during render -- see SystemTab.tsx's hoursSince for the same pattern. */
 function isCronStale(
@@ -33,7 +33,7 @@ const TABS: { value: AdminTab; label: string }[] = [
   { value: "profiles", label: "Profiles" },
   { value: "users", label: "Users" },
   { value: "system", label: "System" },
-  { value: "review", label: "Review" },
+  { value: "decisions", label: "Decisions" },
   { value: "traffic", label: "Traffic" },
 ];
 
@@ -45,7 +45,7 @@ type Props = {
   providerStaleHours: number;
   lastScheduledRun: Awaited<ReturnType<typeof getLastScheduledRun>>;
   scheduledRunStaleHours: number;
-  reviewQueue: Awaited<ReturnType<typeof listReviewQueue>>;
+  decisionLog: Awaited<ReturnType<typeof listDecisionLog>>;
   newsSourceHealth: Awaited<ReturnType<typeof listNewsSourceHealth>>;
   traffic: Awaited<ReturnType<typeof getTrafficReport>>;
 };
@@ -58,13 +58,12 @@ export function AdminTabs({
   providerStaleHours,
   lastScheduledRun,
   scheduledRunStaleHours,
-  reviewQueue,
+  decisionLog,
   newsSourceHealth,
   traffic,
 }: Props) {
   const [active, setActive] = useState<AdminTab>("profiles");
 
-  const openReviewCount = reviewQueue.length;
   const staleProviderCount = providerHealth.filter((provider) => provider.stale).length;
   const cronLooksStale = isCronStale(lastScheduledRun, scheduledRunStaleHours);
 
@@ -117,15 +116,6 @@ export function AdminTabs({
               }`}
             >
               {tab.label}
-              {tab.value === "review" && openReviewCount > 0 && (
-                <span
-                  className="ml-1.5 rounded-full bg-red-100 px-1.5 py-0.5 text-xs font-semibold text-red-800"
-                  title={`${reviewQueue.length} ingest review item(s)`}
-                >
-                  {openReviewCount}
-                  <span className="sr-only"> items awaiting review</span>
-                </span>
-              )}
               {tab.value === "system" && staleProviderCount > 0 && (
                 <span
                   className="ml-1.5 rounded-full bg-red-100 px-1.5 py-0.5 text-xs font-semibold text-red-800"
@@ -190,14 +180,14 @@ export function AdminTabs({
           />
         </div>
       )}
-      {active === "review" && (
+      {active === "decisions" && (
         <div
-          id="admin-tabpanel-review"
+          id="admin-tabpanel-decisions"
           role="tabpanel"
-          aria-labelledby="admin-tab-review"
+          aria-labelledby="admin-tab-decisions"
           tabIndex={0}
         >
-          <ReviewTab reviewQueue={reviewQueue} />
+          <DecisionLogTab items={decisionLog} />
         </div>
       )}
       {active === "traffic" && (

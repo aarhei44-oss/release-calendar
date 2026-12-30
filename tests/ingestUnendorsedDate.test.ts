@@ -20,11 +20,11 @@ import type { Candidate, RunDiffChange } from "@/lib/ingest/types";
  *
  * Rule G3 was hit hardest, and is what this file mostly tests: its entire
  * purpose is that a lone retailer date -- the tier most prone to end-of-month
- * placeholders -- must hold still for seven runs before anyone believes it.
- * Seeding published it on run one, leaving G3 with nothing to gate.
+ * placeholders -- must hold still for seven days before anyone believes it.
+ * Seeding published it on day one, leaving G3 with nothing to gate.
  *
- * A single RETAILER provider, so no other rule can fire and the streak is the
- * only route to publication.
+ * A single RETAILER provider, so no other rule can fire and holding still
+ * is the only route to publication.
  */
 
 const GAME_SLUG = `unendorsed-date-test-${crypto.randomUUID()}`;
@@ -32,7 +32,7 @@ const NOW = new Date("2026-06-01T00:00:00.000Z");
 const STREET_DATE = "2026-11-06T00:00:00.000Z";
 
 let installId: string;
-let runCounter = 0;
+let day = 0;
 
 type WireRow = { id: string; name: string; date: string };
 
@@ -61,9 +61,10 @@ const retailer: Provider = {
   },
 };
 
-async function runWith(rows: WireRow[]) {
-  runCounter += 1;
-  const at = new Date(NOW.getTime() + runCounter * 60_000);
+/** One nightly run. `sameDay` makes it a second run on the day of the last one. */
+async function runWith(rows: WireRow[], { sameDay = false } = {}) {
+  if (!sameDay) day += 1;
+  const at = new Date(NOW.getTime() + day * 24 * 60 * 60 * 1000);
 
   const run = await prisma.scanRun.create({
     data: {
@@ -154,7 +155,7 @@ describe("a claim that satisfies no gate rule", () => {
     await runWith([{ id: setName, name: setName, date: STREET_DATE }]);
 
     // The date is not lost, it is just not endorsed: it is on the claim, which
-    // is where a reviewer can see it and where the streak is counted from.
+    // is where an admin can see it and where the days are counted from.
     const event = await eventFor(setName);
     const claims = await prisma.sourceClaim.findMany({ where: { releaseEventId: event.id } });
     expect(claims).toHaveLength(1);
@@ -162,15 +163,16 @@ describe("a claim that satisfies no gate rule", () => {
   });
 });
 
-describe("G3's seven-run streak, which the seeded date used to short-circuit", () => {
-  it("holds for six runs and publishes on the seventh", async () => {
+describe("G3's seven-day hold, which the seeded date used to short-circuit", () => {
+  it("holds for six days and publishes on the seventh", async () => {
     const setName = `Slow Burn ${crypto.randomUUID().slice(0, 8)}`;
     const rows = [{ id: setName, name: setName, date: STREET_DATE }];
 
-    for (let run = 1; run < GATE_THRESHOLDS.retailerCorroborationRuns; run++) {
+    // Days since it was first read: 0 on the first night.
+    for (let held = 0; held < GATE_THRESHOLDS.retailerHoldDays; held++) {
       await runWith(rows);
       const event = await eventFor(setName);
-      expect(event.dateType, `run ${run} should still be holding`).toBe("TBD");
+      expect(event.dateType, `day ${held} should still be holding`).toBe("TBD");
     }
 
     const changes = await runWith(rows);
@@ -184,14 +186,22 @@ describe("G3's seven-run streak, which the seeded date used to short-circuit", (
     expect(change?.reason).toBe("RETAILER_STREAK");
   });
 
-  it("restarts the streak when the retailer's date moves, which is the placeholder churn G3 exists for", async () => {
+  it("counts days, not runs: any number of runs on one day is still one day", async () => {
+    const setName = `Busy Day ${crypto.randomUUID().slice(0, 8)}`;
+    const rows = [{ id: setName, name: setName, date: STREET_DATE }];
+    await runWith(rows);
+    for (let run = 0; run < GATE_THRESHOLDS.retailerHoldDays + 1; run++) await runWith(rows, { sameDay: true });
+    expect((await eventFor(setName)).dateType).toBe("TBD");
+  });
+
+  it("starts again when the retailer's date moves, which is the placeholder churn G3 exists for", async () => {
     const setName = `Churning ${crypto.randomUUID().slice(0, 8)}`;
 
-    // Six runs of an end-of-month placeholder...
-    for (let run = 1; run < GATE_THRESHOLDS.retailerCorroborationRuns; run++) {
+    // A week, less a day, of an end-of-month placeholder...
+    for (let night = 0; night < GATE_THRESHOLDS.retailerHoldDays; night++) {
       await runWith([{ id: setName, name: setName, date: "2026-11-30T00:00:00.000Z" }]);
     }
-    // ...then the real date lands. The streak starts over, so nothing publishes.
+    // ...then the real date lands. The count starts over, so nothing publishes.
     await runWith([{ id: setName, name: setName, date: STREET_DATE }]);
 
     const event = await eventFor(setName);
@@ -201,12 +211,12 @@ describe("G3's seven-run streak, which the seeded date used to short-circuit", (
 
 describe("what still publishes immediately", () => {
   it("an event whose evidence does satisfy a rule -- the fix costs nothing there", async () => {
-    // Same retailer, but seven runs deep, is the closest single-provider
+    // Same retailer, but seven days on, is the closest single-provider
     // analogue of "a rule fired": the point is that once one does, the date is
     // written by the verdict and not by the row's creation.
     const setName = `Qualified ${crypto.randomUUID().slice(0, 8)}`;
     const rows = [{ id: setName, name: setName, date: STREET_DATE }];
-    for (let run = 0; run < GATE_THRESHOLDS.retailerCorroborationRuns; run++) {
+    for (let night = 0; night <= GATE_THRESHOLDS.retailerHoldDays; night++) {
       await runWith(rows);
     }
 

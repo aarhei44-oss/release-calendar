@@ -26,9 +26,7 @@ import {
   replayIngestRun,
   retryIngestRun,
   triggerFreshnessCheck,
-  listReviewQueue,
-  countOpenReviewItems,
-  resolveReviewItem,
+  listDecisionLog,
 } from "@/app/admin/actions";
 
 const mockGetServerSession = vi.mocked(getServerSession);
@@ -95,9 +93,7 @@ describe("admin Server Actions -- authorization", () => {
     ["replayIngestRun", () => replayIngestRun("no-such-run")],
     ["retryIngestRun", () => retryIngestRun("no-such-run")],
     ["triggerFreshnessCheck", () => triggerFreshnessCheck()],
-    ["listReviewQueue", () => listReviewQueue()],
-    ["countOpenReviewItems", () => countOpenReviewItems()],
-    ["resolveReviewItem", () => resolveReviewItem("no-such-item", { kind: "dismiss" })],
+    ["listDecisionLog", () => listDecisionLog()],
   ];
 
   for (const [name, call] of unauthenticatedCases) {
@@ -196,7 +192,7 @@ describe("triggerRetentionCleanup (System tab)", () => {
   });
 });
 
-describe("v2 ingest admin actions (System tab / Review tab)", () => {
+describe("v2 ingest admin actions (System tab)", () => {
   it("reports provider health classified OK/PARTIAL/FAILED across a run's providers", async () => {
     const run = await prisma.scanRun.create({
       data: { scopeType: "ALL", trigger: "SCHEDULED", status: "SUCCEEDED", startedAt: new Date(), finishedAt: new Date() },
@@ -214,6 +210,8 @@ describe("v2 ingest admin actions (System tab / Review tab)", () => {
     const row = health.find((r) => r.id === run.id);
     expect(row?.providerHealth).toBe("PARTIAL");
     expect(row?.hasFailedProviders).toBe(true);
+    // Only the newest run offers Replay and Retry.
+    expect(health.filter((r) => r.isLatest).map((r) => r.id)).toEqual([run.id]);
   });
 
   it("lists per-provider freshness including a standing alarm", async () => {
@@ -248,17 +246,17 @@ describe("v2 ingest admin actions (System tab / Review tab)", () => {
   });
 });
 
-describe("review queue resolution (Review tab)", () => {
+describe("decision log (Decisions tab)", () => {
   let productSetId: string;
 
   beforeAll(async () => {
     const productSet = await prisma.productSet.create({
-      data: { tcgProfileInstallId: installId, code: "REVIEWQ-1", name: "Review Queue Test Set" },
+      data: { tcgProfileInstallId: installId, code: "DECISIONS-1", name: "Decision Log Test Set" },
     });
     productSetId = productSet.id;
   });
 
-  async function createReviewItem() {
+  async function createReviewItem(resolved?: { resolvedAt: Date; resolvedNote: string }) {
     const event = await prisma.releaseEvent.create({
       data: {
         productSetId,
@@ -273,6 +271,7 @@ describe("review queue resolution (Review tab)", () => {
       data: {
         releaseEventId: event.id,
         reason: "CONFLICT",
+        ...resolved,
         detail: {
           publishedDate: { kind: "EXACT", date: "2026-06-01T00:00:00.000Z" },
           proposedDate: { kind: "EXACT", date: "2026-06-10T00:00:00.000Z" },
@@ -282,7 +281,7 @@ describe("review queue resolution (Review tab)", () => {
               origin: "test-origin-a",
               tier: "RETAILER",
               date: { kind: "EXACT", date: "2026-06-01T00:00:00.000Z" },
-              consecutiveRuns: 1,
+              heldDays: 1,
               seenInCurrentRun: true,
               lastSeenAt: "2026-06-01T00:00:00.000Z",
             },
@@ -290,7 +289,7 @@ describe("review queue resolution (Review tab)", () => {
               origin: "test-origin-b",
               tier: "RETAILER",
               date: { kind: "EXACT", date: "2026-06-10T00:00:00.000Z" },
-              consecutiveRuns: 1,
+              heldDays: 1,
               seenInCurrentRun: true,
               lastSeenAt: "2026-06-01T00:00:00.000Z",
             },
@@ -301,82 +300,27 @@ describe("review queue resolution (Review tab)", () => {
     return { event, item };
   }
 
-  it("lists an open review item with its claims", async () => {
+  it("lists an open item with its claims and what the calendar shows", async () => {
     const { item, event } = await createReviewItem();
 
     mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    const queue = await listReviewQueue();
-
-    const row = queue.find((r) => r.id === item.id);
+    const row = (await listDecisionLog()).find((r) => r.id === item.id);
     expect(row?.eventId).toBe(event.id);
     expect(row?.claims).toHaveLength(2);
-
-    mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    await expect(countOpenReviewItems()).resolves.toBeGreaterThanOrEqual(1);
+    expect(row?.claims[0].heldDays).toBe(1);
+    expect(row?.currentDate).toEqual({ kind: "EXACT", date: new Date("2026-06-01") });
+    expect(row?.resolvedAt).toBeNull();
   });
 
-  it("accepting a claim writes its date onto the event and pins isManualOverride", async () => {
-    const { item, event } = await createReviewItem();
+  it("keeps an ended item in the log, with how it ended, after the open ones", async () => {
+    const ended = await createReviewItem({ resolvedAt: new Date(), resolvedNote: "Dropped: the evidence no longer gives that date." });
+    const open = await createReviewItem();
 
     mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    await resolveReviewItem(item.id, { kind: "accept", claimIndex: 1, note: "trusting origin b" });
-
-    const updated = await prisma.releaseEvent.findUniqueOrThrow({ where: { id: event.id } });
-    expect(updated.isManualOverride).toBe(true);
-    expect(updated.dateExact?.toISOString()).toBe("2026-06-10T00:00:00.000Z");
-    expect(updated.manualNotes).toBe("trusting origin b");
-
-    const resolved = await prisma.reviewItem.findUniqueOrThrow({ where: { id: item.id } });
-    expect(resolved.resolvedAt).not.toBeNull();
-
-    mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    const queue = await listReviewQueue();
-    expect(queue.map((r) => r.id)).not.toContain(item.id);
-  });
-
-  it("keeping the current value closes the item without touching the event", async () => {
-    const { item, event } = await createReviewItem();
-    const before = await prisma.releaseEvent.findUniqueOrThrow({ where: { id: event.id } });
-
-    mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    await resolveReviewItem(item.id, { kind: "keep" });
-
-    const after = await prisma.releaseEvent.findUniqueOrThrow({ where: { id: event.id } });
-    expect(after.isManualOverride).toBe(before.isManualOverride);
-    expect(after.dateExact?.toISOString()).toBe(before.dateExact?.toISOString());
-
-    const resolved = await prisma.reviewItem.findUniqueOrThrow({ where: { id: item.id } });
-    expect(resolved.resolvedAt).not.toBeNull();
-  });
-
-  it("dismissing closes the item without touching the event", async () => {
-    const { item, event } = await createReviewItem();
-
-    mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    await resolveReviewItem(item.id, { kind: "dismiss" });
-
-    const after = await prisma.releaseEvent.findUniqueOrThrow({ where: { id: event.id } });
-    expect(after.isManualOverride).toBe(false);
-
-    const resolved = await prisma.reviewItem.findUniqueOrThrow({ where: { id: item.id } });
-    expect(resolved.resolvedAt).not.toBeNull();
-  });
-
-  it("rejects resolving an already-resolved item", async () => {
-    const { item } = await createReviewItem();
-    mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    await resolveReviewItem(item.id, { kind: "dismiss" });
-
-    mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    await expect(resolveReviewItem(item.id, { kind: "dismiss" })).rejects.toThrow();
-  });
-
-  it("rejects an out-of-range claimIndex on accept", async () => {
-    const { item } = await createReviewItem();
-    mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    await expect(resolveReviewItem(item.id, { kind: "accept", claimIndex: 99 })).rejects.toThrow(
-      /no longer part of this review item/,
-    );
+    const log = await listDecisionLog();
+    const at = (id: string) => log.findIndex((r) => r.id === id);
+    expect(log[at(ended.item.id)].resolvedNote).toBe("Dropped: the evidence no longer gives that date.");
+    expect(at(open.item.id)).toBeLessThan(at(ended.item.id));
   });
 });
 

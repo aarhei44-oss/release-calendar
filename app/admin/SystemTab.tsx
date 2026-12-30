@@ -81,8 +81,8 @@ function TotalsSummary({ totals }: { totals: { eventsPublished: number; productS
   const parts: string[] = [];
   if (totals.productSetsCreated > 0) parts.push(`${totals.productSetsCreated} new product set(s)`);
   if (totals.eventsPublished > 0) parts.push(`${totals.eventsPublished} event(s) published`);
-  if (totals.reviewItemsOpened > 0) parts.push(`${totals.reviewItemsOpened} flagged for review`);
-  if (totals.eventsStale > 0) parts.push(`${totals.eventsStale} gone stale`);
+  if (totals.reviewItemsOpened > 0) parts.push(`${totals.reviewItemsOpened} doubtful date(s)`);
+  if (totals.eventsStale > 0) parts.push(`${totals.eventsStale} with no current source`);
   if (parts.length === 0) return <span className="text-gray-500">No changes</span>;
   return <>{parts.join(" · ")}</>;
 }
@@ -414,7 +414,8 @@ export function SystemTab({
           <strong>Replay</strong> re-runs Normalize → Apply over the bytes this run already stored — <em>no network I/O
           at all</em>, so it answers &ldquo;what would today&rsquo;s code conclude from that day&rsquo;s data&rdquo;.{" "}
           <strong>Retry failed</strong> re-fetches <em>only</em> the providers that FAILED, merges them into the same run,
-          and replays; providers that succeeded are never re-requested.
+          and replays; providers that succeeded are never re-requested. Both work on the latest run only, because older
+          data has been superseded.
         </p>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
@@ -488,11 +489,11 @@ export function SystemTab({
                       <div className="flex flex-col gap-1">
                         <button
                           type="button"
-                          disabled={isPending || runRow.providerRuns.length === 0}
+                          disabled={isPending || !runRow.isLatest || runRow.providerRuns.length === 0}
                           onClick={() =>
                             run("Replay", async () => {
                               const result = await replayIngestRun(runRow.id);
-                              return `Replayed (no network): ${result.totals.candidates} candidate(s), ${result.totals.eventsPublished} published, ${result.totals.eventsFlagged} flagged.`;
+                              return `Replayed (no network): ${result.totals.candidates} candidate(s), ${result.totals.eventsPublished} published, ${result.totals.eventsFlagged} big move(s) waiting.`;
                             })
                           }
                           title="Re-runs the pipeline over this run's stored payloads. Performs no network requests."
@@ -502,7 +503,7 @@ export function SystemTab({
                         </button>
                         <button
                           type="button"
-                          disabled={isPending || !runRow.hasFailedProviders}
+                          disabled={isPending || !runRow.isLatest || !runRow.hasFailedProviders}
                           onClick={() =>
                             run("Retry", async () => {
                               const result = await retryIngestRun(runRow.id);

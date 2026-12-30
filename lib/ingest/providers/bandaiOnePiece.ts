@@ -168,6 +168,7 @@ export const bandaiOnePieceProvider: Provider = {
   origin: "bandai-official",
   tier: "OFFICIAL",
   games: [GAME],
+  parserVersion: 1,
   fetch: (ctx: FetchContext) => fetchPublisherPages(PROVIDER_KEY, ONE_PIECE_PAGES, ctx),
   parse: parseOnePiece,
 };

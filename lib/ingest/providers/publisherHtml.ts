@@ -13,7 +13,7 @@ import type { FetchContext } from "./types";
  * otherwise holds to, and it is worth naming why it is worth making. One Piece
  * and Gundam had exactly one origin each (tcgcsv), so under the gate their dates
  * could only ever publish via rule G3 -- a lone retailer claim that has held
- * still for seven consecutive runs. A publisher's own product page is an
+ * still for seven days. A publisher's own product page is an
  * OFFICIAL-tier primary source, which publishes immediately under G1. Four
  * publisher-owned pages is a very different proposition from twenty fan sites,
  * and it is the difference between two of our seven games being a week slow and

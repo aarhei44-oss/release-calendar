@@ -6,7 +6,9 @@ import {
   type CandidateDate,
   type ClaimRecord,
   type OriginRegistry,
+  type PendingMove,
   type PublishedState,
+  type Verdict,
 } from "@/lib/ingest/types";
 
 /**
@@ -60,11 +62,14 @@ function daysBefore(days: number): Date {
   return new Date(NOW.getTime() - days * DAY_MS);
 }
 
-function claim(overrides: Partial<ClaimRecord> & Pick<ClaimRecord, "origin">): ClaimRecord {
+function claim({
+  heldDays = 1,
+  ...overrides
+}: Partial<ClaimRecord> & Pick<ClaimRecord, "origin"> & { heldDays?: number }): ClaimRecord {
   return {
     tier: REGISTRY[overrides.origin]?.tier ?? "COMMUNITY",
     date: exact("2026-07-01T00:00:00.000Z"),
-    consecutiveRuns: 1,
+    heldSince: daysBefore(heldDays),
     seenInCurrentRun: true,
     lastSeenAt: NOW,
     confidenceWeight: 0.8,
@@ -74,6 +79,10 @@ function claim(overrides: Partial<ClaimRecord> & Pick<ClaimRecord, "origin">): C
 
 function publishedAt(iso: string, status: PublishedState["status"] = "CONFIRMED"): PublishedState {
   return { date: exact(iso), status };
+}
+
+function issue(verdict: Verdict, reason: Verdict["issues"][number]["reason"]) {
+  return verdict.issues.find((entry) => entry.reason === reason);
 }
 
 function gate(claims: ClaimRecord[], published: PublishedState | null = null, now: Date = NOW) {
@@ -98,8 +107,9 @@ describe("GATE_THRESHOLDS", () => {
   it("keeps every tunable number in one exported place", () => {
     expect(GATE_THRESHOLDS).toEqual({
       agreementDays: 3,
-      retailerCorroborationRuns: 7,
+      retailerHoldDays: 7,
       largeShiftDays: 14,
+      largeShiftHoldDays: 3,
     });
   });
 });
@@ -151,12 +161,10 @@ describe("G1: a single OFFICIAL claim publishes", () => {
     expect(verdict.reason).toBe("OFFICIAL_SINGLE");
     expect(verdict.date).toEqual(exact("2026-07-01T00:00:00.000Z"));
     expect(verdict.status).toBe("CONFIRMED");
-    expect(verdict.review).toBeNull();
+    expect(verdict.issues).toEqual([]);
   });
 
   it("publishes despite a lone uncorroborated community claim disagreeing", () => {
-    // The community claim never qualified on its own, so it is not a
-    // "competing claim" in G5's sense -- it is just noise.
     const verdict = gate([
       claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
       claim({ origin: "communityA", date: exact("2026-08-01T00:00:00.000Z") }),
@@ -280,55 +288,61 @@ describe("G2: two independent origins agreeing within the agreement window", () 
 // G3 -- a lone retailer claim, held still for long enough.
 // ---------------------------------------------------------------------------
 
-describe("G3: a lone RETAILER claim needs 7 consecutive unchanged runs", () => {
-  it("holds at six runs", () => {
-    const verdict = gate([claim({ origin: "retailerA", consecutiveRuns: 6 })]);
+describe("G3: a lone RETAILER date needs to have held for 7 days", () => {
+  it("holds at six days", () => {
+    const verdict = gate([claim({ origin: "retailerA", heldDays: 6 })]);
     expect(verdict.action).toBe("HOLD");
     expect(verdict.reason).toBe("AWAITING_CORROBORATION");
     expect(verdict.date).toBeNull();
   });
 
-  it("publishes at exactly seven runs", () => {
-    const verdict = gate([claim({ origin: "retailerA", consecutiveRuns: 7 })]);
+  it("publishes at exactly seven days", () => {
+    const verdict = gate([claim({ origin: "retailerA", heldDays: 7 })]);
     expect(verdict.action).toBe("PUBLISH");
     expect(verdict.rule).toBe("G3");
     expect(verdict.reason).toBe("RETAILER_STREAK");
   });
 
-  it("keeps publishing past seven runs", () => {
-    expect(gate([claim({ origin: "retailerA", consecutiveRuns: 20 })]).action).toBe("PUBLISH");
+  it("keeps publishing past seven days", () => {
+    expect(gate([claim({ origin: "retailerA", heldDays: 20 })]).action).toBe("PUBLISH");
   });
 
   it("never applies to a COMMUNITY-tier claim, however long its streak", () => {
-    const verdict = gate([claim({ origin: "communityA", consecutiveRuns: 500 })]);
+    const verdict = gate([claim({ origin: "communityA", heldDays: 500 })]);
     expect(verdict.action).toBe("HOLD");
     expect(verdict.reason).toBe("AWAITING_CORROBORATION");
   });
 
-  it("does not publish when another origin contradicts, and reports the streak reset", () => {
+  it("counts calendar days, whatever time of day the runs happen", () => {
+    // First read late one evening, judged early on the seventh day after.
+    const heldSince = new Date("2026-05-25T23:50:00.000Z");
+    expect(gate([claim({ origin: "retailerA", heldSince })], null, new Date("2026-06-01T00:10:00.000Z")).rule).toBe("G3");
+    expect(gate([claim({ origin: "retailerA", heldSince })], null, new Date("2026-05-31T23:59:00.000Z")).rule).toBe("NONE");
+  });
+
+  it("does not publish while another origin contradicts it and neither has held", () => {
     const verdict = gate([
-      claim({ origin: "retailerA", consecutiveRuns: 7, date: exact("2026-07-01T00:00:00.000Z") }),
+      claim({ origin: "retailerA", heldDays: 6, date: exact("2026-07-01T00:00:00.000Z") }),
       claim({ origin: "communityA", date: exact("2026-07-20T00:00:00.000Z") }),
     ]);
     expect(verdict.action).toBe("HOLD");
     expect(verdict.reason).toBe("CONTRADICTED");
-    expect(verdict.streakResets.sort()).toEqual(["communityA", "retailerA"]);
   });
 
   it("is not contradicted by a SPECULATIVE claim -- rumour tier cannot veto either", () => {
     const verdict = gate([
-      claim({ origin: "retailerA", consecutiveRuns: 7, date: exact("2026-07-01T00:00:00.000Z") }),
+      claim({ origin: "retailerA", heldDays: 7, date: exact("2026-07-01T00:00:00.000Z") }),
       claim({ origin: "rumor", date: exact("2026-09-01T00:00:00.000Z") }),
     ]);
     expect(verdict.action).toBe("PUBLISH");
     expect(verdict.rule).toBe("G3");
-    expect(verdict.streakResets).toEqual([]);
+    expect(verdict.issues).toEqual([]);
   });
 
   it("is unaffected by a second retailer that agrees -- that is G2's job, and it wins", () => {
     const verdict = gate([
-      claim({ origin: "retailerA", consecutiveRuns: 1, date: exact("2026-07-01T00:00:00.000Z") }),
-      claim({ origin: "retailerB", consecutiveRuns: 1, date: exact("2026-07-01T00:00:00.000Z") }),
+      claim({ origin: "retailerA", heldDays: 1, date: exact("2026-07-01T00:00:00.000Z") }),
+      claim({ origin: "retailerB", heldDays: 1, date: exact("2026-07-01T00:00:00.000Z") }),
     ]);
     expect(verdict.action).toBe("PUBLISH");
     expect(verdict.rule).toBe("G2");
@@ -361,7 +375,7 @@ describe("G4: SPECULATIVE tier never publishes a date", () => {
   });
 
   it("does not publish even on a very long rumour streak", () => {
-    const verdict = gate([claim({ origin: "rumor", consecutiveRuns: 999 })]);
+    const verdict = gate([claim({ origin: "rumor", heldDays: 999 })]);
     expect(verdict.action).toBe("HOLD");
     expect(verdict.rule).toBe("G4");
   });
@@ -395,266 +409,366 @@ describe("G4: SPECULATIVE tier never publishes a date", () => {
 });
 
 // ---------------------------------------------------------------------------
-// G5 -- conflict.
+// Conflicts: official first, then the most independent sources, then what shows.
 // ---------------------------------------------------------------------------
 
-describe("G5: qualifying claims that disagree by more than 3 days conflict", () => {
-  it("flags rather than picking a winner when two official claims disagree", () => {
-    const verdict = gate([
-      claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-      claim({ origin: "official2", date: exact("2026-07-20T00:00:00.000Z") }),
-    ]);
-    expect(verdict.action).toBe("FLAG");
-    expect(verdict.rule).toBe("G5");
-    expect(verdict.reason).toBe("CONFLICT");
-    expect(verdict.review?.reason).toBe("CONFLICT");
-  });
+describe("conflicts resolve themselves", () => {
+  const JULY_1 = exact("2026-07-01T00:00:00.000Z");
+  const JULY_10 = exact("2026-07-10T00:00:00.000Z");
+  const JULY_20 = exact("2026-07-20T00:00:00.000Z");
 
-  it("holds the PREVIOUSLY published value, not either competing claim", () => {
+  it("the official date wins over any number of others who agree", () => {
     const verdict = gate(
       [
-        claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-        claim({ origin: "official2", date: exact("2026-07-20T00:00:00.000Z") }),
+        claim({ origin: "official", date: JULY_1 }),
+        claim({ origin: "retailerA", date: JULY_10, heldDays: 90 }),
+        claim({ origin: "communityA", date: JULY_10 }),
+        claim({ origin: "communityB", date: JULY_10 }),
       ],
-      publishedAt("2026-06-10T00:00:00.000Z"),
+      publishedAt("2026-07-10T00:00:00.000Z"),
     );
-    expect(verdict.action).toBe("FLAG");
-    expect(verdict.date).toEqual(exact("2026-06-10T00:00:00.000Z"));
-    expect(verdict.status).toBe("CONFIRMED");
+    expect(verdict).toMatchObject({ action: "PUBLISH", rule: "G1", date: JULY_1, status: "CONFIRMED" });
   });
 
-  it("does not resolve by recency: reversing the claim order changes nothing", () => {
+  it("a standing official date can't be displaced on a night its page didn't change", () => {
+    const verdict = gate(
+      [
+        claim({ origin: "official", date: JULY_1, seenInCurrentRun: false, lastSeenAt: daysBefore(60) }),
+        claim({ origin: "retailerA", date: JULY_10, heldDays: 30 }),
+      ],
+      publishedAt("2026-07-01T00:00:00.000Z"),
+    );
+    expect(verdict).toMatchObject({ action: "PUBLISH", rule: "G1", date: JULY_1, status: "CONFIRMED" });
+  });
+
+  it("without an official date, the date most independent sources give wins", () => {
+    const verdict = gate(
+      [
+        claim({ origin: "retailerA", date: JULY_10, heldDays: 90 }),
+        claim({ origin: "communityA", date: JULY_1 }),
+        claim({ origin: "communityB", date: JULY_1 }),
+      ],
+      publishedAt("2026-07-10T00:00:00.000Z"),
+    );
+    expect(verdict).toMatchObject({ action: "PUBLISH", rule: "G2", date: JULY_1 });
+    expect(verdict.supportingOrigins.sort()).toEqual(["communityA", "communityB"]);
+  });
+
+  it("counts mirrors of one source once when comparing support", () => {
+    // Three origins say July 10, but they are one source; two say July 1.
+    const verdict = gate([
+      claim({ origin: "hub", date: JULY_10 }),
+      claim({ origin: "hubMirror", date: JULY_10 }),
+      claim({ origin: "hubDeep", date: JULY_10 }),
+      claim({ origin: "communityA", date: JULY_1 }),
+      claim({ origin: "retailerA", date: JULY_1 }),
+    ]);
+    expect(verdict).toMatchObject({ action: "PUBLISH", rule: "G2", date: JULY_1 });
+  });
+
+  it("on a tie, keeps the date already showing, however long the retailer's has held", () => {
+    const verdict = gate(
+      [claim({ origin: "retailerA", date: JULY_10, heldDays: 90 }), claim({ origin: "communityA", date: JULY_1 })],
+      publishedAt("2026-07-01T00:00:00.000Z", "ANNOUNCED"),
+    );
+    expect(verdict).toMatchObject({ action: "HOLD", rule: "G5", reason: "CONFLICT", date: JULY_1, status: "ANNOUNCED" });
+  });
+
+  it("a two-against-two tie also keeps what is showing", () => {
+    const verdict = gate(
+      [
+        claim({ origin: "retailerA", date: JULY_10 }),
+        claim({ origin: "retailerB", date: JULY_10 }),
+        claim({ origin: "communityA", date: JULY_1 }),
+        claim({ origin: "communityB", date: JULY_1 }),
+      ],
+      publishedAt("2026-07-01T00:00:00.000Z"),
+    );
+    expect(verdict).toMatchObject({ action: "HOLD", rule: "G5", date: JULY_1 });
+  });
+
+  it("on a tie with nothing showing, uses the retailer's date once it has held for 7 days", () => {
+    const tie = (heldDays: number) =>
+      gate([claim({ origin: "retailerA", date: JULY_10, heldDays }), claim({ origin: "communityA", date: JULY_1, heldDays: 90 })]);
+    expect(tie(6)).toMatchObject({ action: "HOLD", reason: "CONTRADICTED", date: null });
+    expect(tie(7)).toMatchObject({ action: "PUBLISH", rule: "G3", date: JULY_10 });
+  });
+
+  it("two official sources that disagree keep what is showing, else the longest-standing", () => {
     const claims = [
-      claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z"), lastSeenAt: daysBefore(2) }),
-      claim({ origin: "official2", date: exact("2026-07-20T00:00:00.000Z"), lastSeenAt: NOW }),
+      claim({ origin: "official", date: JULY_1, heldDays: 5 }),
+      claim({ origin: "official2", date: JULY_20, heldDays: 50 }),
     ];
-    const forward = gate(claims, publishedAt("2026-06-10T00:00:00.000Z"));
-    const reversed = gate([...claims].reverse(), publishedAt("2026-06-10T00:00:00.000Z"));
-    expect(reversed.action).toBe(forward.action);
-    expect(reversed.date).toEqual(forward.date);
-    expect(reversed.reason).toBe(forward.reason);
+    expect(gate(claims, publishedAt("2026-07-01T00:00:00.000Z"))).toMatchObject({ action: "HOLD", rule: "G5", date: JULY_1 });
+    expect(gate(claims)).toMatchObject({ action: "PUBLISH", rule: "G1", date: JULY_20 });
+    // A third source settles it.
+    expect(gate([...claims, claim({ origin: "retailerA", date: JULY_1 })])).toMatchObject({ rule: "G1", date: JULY_1 });
   });
 
-  it("does not resolve by tier: an official and a qualifying retailer pair still conflict", () => {
-    const verdict = gate(
-      [
-        claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-        claim({ origin: "retailerA", date: exact("2026-07-20T00:00:00.000Z") }),
-        claim({ origin: "communityA", date: exact("2026-07-20T00:00:00.000Z") }),
-      ],
-      publishedAt("2026-06-10T00:00:00.000Z"),
-    );
-    expect(verdict.action).toBe("FLAG");
-    expect(verdict.rule).toBe("G5");
-    expect(verdict.date).toEqual(exact("2026-06-10T00:00:00.000Z"));
-  });
-
-  it("does not conflict at exactly the agreement threshold", () => {
+  it("a quarter doesn't dispute a day inside it", () => {
+    const quarter: CandidateDate = {
+      kind: "WINDOW",
+      granularity: "QUARTER",
+      start: new Date("2026-07-01T00:00:00.000Z"),
+      end: new Date("2026-09-30T00:00:00.000Z"),
+    };
     const verdict = gate([
-      claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-      claim({ origin: "official2", date: exact("2026-07-04T00:00:00.000Z") }),
+      claim({ origin: "retailerA", date: exact("2026-08-14T00:00:00.000Z"), heldDays: 7 }),
+      claim({ origin: "communityA", date: quarter }),
     ]);
-    expect(verdict.action).toBe("PUBLISH");
-    expect(verdict.rule).toBe("G1");
+    expect(verdict).toMatchObject({ action: "PUBLISH", rule: "G3", date: exact("2026-08-14T00:00:00.000Z") });
+    expect(verdict.issues).toEqual([]);
   });
 
-  it("conflicts just past the agreement threshold", () => {
-    const verdict = gate([
-      claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-      claim({ origin: "official2", date: exact("2026-07-04T12:00:00.000Z") }),
-    ]);
-    expect(verdict.action).toBe("FLAG");
-    expect(verdict.rule).toBe("G5");
-    expect(verdict.review?.detail.gapDays).toBeCloseTo(3.5, 6);
+  it("does not depend on claim order", () => {
+    const claims = [
+      claim({ origin: "official", date: JULY_1 }),
+      claim({ origin: "official2", date: JULY_20 }),
+      claim({ origin: "retailerA", date: JULY_10 }),
+    ];
+    expect(gate([...claims].reverse()).date).toEqual(gate(claims).date);
   });
 
-  it("holds nothing published as nothing published, and still flags", () => {
-    const verdict = gate([
-      claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-      claim({ origin: "official2", date: exact("2026-07-20T00:00:00.000Z") }),
-    ]);
-    expect(verdict.date).toBeNull();
-    expect(verdict.status).toBe("RUMORED");
-    expect(verdict.action).toBe("FLAG");
+  it("treats exactly 3 days apart as agreement and anything more as a conflict", () => {
+    const at = (iso: string) =>
+      gate([claim({ origin: "official", date: JULY_1 }), claim({ origin: "retailerA", date: exact(iso) })]);
+    expect(at("2026-07-04T00:00:00.000Z").issues).toEqual([]);
+    expect(issue(at("2026-07-04T12:00:00.000Z"), "CONFLICT")?.detail.gapDays).toBeCloseTo(3.5, 6);
   });
+});
 
-  it("records every claim in the review detail, machine-readable", () => {
+describe("the CONFLICT issue", () => {
+  it("says what each source said and which date won, and survives JSON storage", () => {
     const verdict = gate(
       [
         claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z"), url: "https://a.example/x" }),
-        claim({ origin: "official2", date: exact("2026-07-20T00:00:00.000Z") }),
+        claim({ origin: "retailerA", date: exact("2026-07-20T00:00:00.000Z"), heldDays: 12 }),
       ],
-      publishedAt("2026-06-10T00:00:00.000Z"),
+      publishedAt("2026-06-20T00:00:00.000Z"),
     );
-    const detail = verdict.review?.detail;
-    expect(detail?.publishedDate).toEqual({ kind: "EXACT", date: "2026-06-10T00:00:00.000Z" });
-    expect(detail?.claims).toHaveLength(2);
-    expect(detail?.claims[0]).toMatchObject({
-      origin: "official",
-      tier: "OFFICIAL",
-      date: { kind: "EXACT", date: "2026-07-01T00:00:00.000Z" },
-      url: "https://a.example/x",
-    });
-    // Must survive a JSON round trip -- it is stored in ReviewItem.detail.
-    expect(JSON.parse(JSON.stringify(detail))).toEqual(detail);
+    const conflict = issue(verdict, "CONFLICT");
+    expect(conflict?.summary).toBe(
+      "official says 2026-07-01; retailerA says 2026-07-20. Showing 2026-07-01, from official.",
+    );
+    expect(conflict?.detail.publishedDate).toEqual({ kind: "EXACT", date: "2026-07-01T00:00:00.000Z" });
+    expect(conflict?.detail.claims[0]).toMatchObject({ origin: "official", url: "https://a.example/x" });
+    expect(conflict?.detail.claims[1]).toMatchObject({ origin: "retailerA", heldDays: 12 });
+    expect(JSON.parse(JSON.stringify(conflict))).toEqual(conflict);
   });
-});
 
-// ---------------------------------------------------------------------------
-// G6 -- large shift.
-// ---------------------------------------------------------------------------
-
-describe("G6: a published date moving more than 14 days is flagged", () => {
-  it("fires even when every origin agrees unanimously", () => {
+  it("is not raised about a release that is already over", () => {
     const verdict = gate(
       [
-        claim({ origin: "official", date: exact("2026-07-20T00:00:00.000Z") }),
-        claim({ origin: "retailerA", date: exact("2026-07-20T00:00:00.000Z") }),
-        claim({ origin: "communityA", date: exact("2026-07-20T00:00:00.000Z") }),
+        claim({ origin: "official", date: exact("2026-05-01T00:00:00.000Z") }),
+        claim({ origin: "retailerA", date: exact("2026-05-20T00:00:00.000Z") }),
       ],
-      publishedAt("2026-07-01T00:00:00.000Z"),
+      publishedAt("2026-05-01T00:00:00.000Z", "RELEASED"),
     );
-    expect(verdict.action).toBe("FLAG");
-    expect(verdict.rule).toBe("G6");
-    expect(verdict.reason).toBe("LARGE_SHIFT");
-    expect(verdict.review?.reason).toBe("LARGE_SHIFT");
-  });
-
-  it("holds the old value pending review", () => {
-    const verdict = gate(
-      [claim({ origin: "official", date: exact("2026-07-20T00:00:00.000Z") })],
-      publishedAt("2026-07-01T00:00:00.000Z"),
-    );
-    expect(verdict.date).toEqual(exact("2026-07-01T00:00:00.000Z"));
-    expect(verdict.review?.detail.proposedDate).toEqual({ kind: "EXACT", date: "2026-07-20T00:00:00.000Z" });
-    expect(verdict.review?.detail.gapDays).toBe(19);
-  });
-
-  it("does not fire at exactly 14 days", () => {
-    const verdict = gate(
-      [claim({ origin: "official", date: exact("2026-07-15T00:00:00.000Z") })],
-      publishedAt("2026-07-01T00:00:00.000Z"),
-    );
-    expect(verdict.action).toBe("PUBLISH");
-    expect(verdict.date).toEqual(exact("2026-07-15T00:00:00.000Z"));
-  });
-
-  it("fires just past 14 days", () => {
-    const verdict = gate(
-      [claim({ origin: "official", date: exact("2026-07-15T12:00:00.000Z") })],
-      publishedAt("2026-07-01T00:00:00.000Z"),
-    );
-    expect(verdict.action).toBe("FLAG");
-    expect(verdict.rule).toBe("G6");
-  });
-
-  it("fires on a large move backwards as well as forwards", () => {
-    const verdict = gate(
-      [claim({ origin: "official", date: exact("2026-06-01T00:00:00.000Z") })],
-      publishedAt("2026-07-01T00:00:00.000Z"),
-    );
-    expect(verdict.action).toBe("FLAG");
-    expect(verdict.rule).toBe("G6");
-  });
-
-  it("does not fire on a first publish, however far out the date is", () => {
-    const verdict = gate([claim({ origin: "official", date: exact("2029-01-01T00:00:00.000Z") })], null);
-    expect(verdict.action).toBe("PUBLISH");
-  });
-
-  it("does not fire when the event was published without a date", () => {
-    const verdict = gate([claim({ origin: "official", date: exact("2029-01-01T00:00:00.000Z") })], {
-      date: null,
-      status: "RUMORED",
-    });
-    expect(verdict.action).toBe("PUBLISH");
+    expect(verdict.issues).toEqual([]);
   });
 });
 
 // ---------------------------------------------------------------------------
-// G7 -- absence.
+// G6 -- big moves have to stand for 3 days.
 // ---------------------------------------------------------------------------
 
-describe("G7: absence never unpublishes or cancels", () => {
-  function absent(overrides: Partial<ClaimRecord> = {}): ClaimRecord {
-    return claim({ origin: "official", seenInCurrentRun: false, lastSeenAt: daysBefore(5), ...overrides });
-  }
+describe("G6: a move of more than 14 days applies once it has stood for 3", () => {
+  const SHOWING = "2026-07-01T00:00:00.000Z";
+  const NEW = "2026-07-20T00:00:00.000Z";
+  const move = (iso: string, pendingMove: PendingMove | null, status: PublishedState["status"] = "CONFIRMED") =>
+    evaluateGate({
+      now: NOW,
+      claims: [claim({ origin: "official", date: exact(iso) })],
+      published: publishedAt(SHOWING, status),
+      origins: REGISTRY,
+      pendingMove,
+    });
 
-  it("goes stale, keeping the published date and status", () => {
-    const verdict = gate([absent()], publishedAt("2026-12-01T00:00:00.000Z"));
-    expect(verdict.action).toBe("STALE");
-    expect(verdict.rule).toBe("G7");
-    expect(verdict.reason).toBe("ABSENT");
-    expect(verdict.date).toEqual(exact("2026-12-01T00:00:00.000Z"));
-    expect(verdict.status).toBe("CONFIRMED");
-  });
-
-  it("never cancels an upcoming event, however long every source is silent", () => {
-    // An unchanged official page yields no claims, so silence of any length is
-    // normal. This rule once cancelled real releases at day 14.
-    for (const days of [13, 14, 31, 365]) {
-      const verdict = gate([absent({ lastSeenAt: daysBefore(days) })], publishedAt("2026-12-01T00:00:00.000Z"));
-      expect(verdict.action).toBe("STALE");
-      expect(verdict.reason).toBe("ABSENT");
-      expect(verdict.status).toBe("CONFIRMED");
-      expect(verdict.date).toEqual(exact("2026-12-01T00:00:00.000Z"));
-    }
-  });
-
-  it("never cancels an event whose date has already passed -- that is shipping, not cancellation", () => {
-    const verdict = gate([absent({ lastSeenAt: daysBefore(60) })], publishedAt("2026-01-01T00:00:00.000Z", "RELEASED"));
-    expect(verdict.action).toBe("STALE");
-    expect(verdict.reason).toBe("ABSENT");
-    expect(verdict.status).toBe("RELEASED");
-    expect(verdict.date).toEqual(exact("2026-01-01T00:00:00.000Z"));
-  });
-
-  it("leaves an event that is already cancelled as it is", () => {
+  it("waits on first sight, even when every origin agrees", () => {
     const verdict = gate(
-      [absent({ lastSeenAt: daysBefore(90) })],
-      publishedAt("2026-12-01T00:00:00.000Z", "CANCELLED"),
+      [
+        claim({ origin: "official", date: exact(NEW) }),
+        claim({ origin: "retailerA", date: exact(NEW) }),
+        claim({ origin: "communityA", date: exact(NEW) }),
+      ],
+      publishedAt(SHOWING),
     );
-    expect(verdict.reason).toBe("ABSENT");
-    expect(verdict.status).toBe("CANCELLED");
+    expect(verdict).toMatchObject({ action: "FLAG", rule: "G6", reason: "LARGE_SHIFT", date: exact(SHOWING) });
+    expect(issue(verdict, "LARGE_SHIFT")?.detail).toMatchObject({
+      proposedDate: { kind: "EXACT", date: NEW },
+      gapDays: 19,
+      pendingSince: NOW.toISOString(),
+    });
   });
 
-  it("does not cancel a dateless rumour that everyone stopped reporting", () => {
-    const verdict = gate([absent({ lastSeenAt: daysBefore(30) })], { date: null, status: "RUMORED" });
-    expect(verdict.reason).toBe("ABSENT");
-    expect(verdict.status).toBe("RUMORED");
-    expect(verdict.date).toBeNull();
+  it("still waits after 2 days and applies after 3", () => {
+    expect(move(NEW, { date: exact(NEW), since: daysBefore(2) }).action).toBe("FLAG");
+    const applied = move(NEW, { date: exact(NEW), since: daysBefore(3) });
+    expect(applied).toMatchObject({ action: "PUBLISH", rule: "G1", date: exact(NEW) });
+    expect(applied.issues).toEqual([]);
   });
 
-  it("survives an event with no claims on record at all", () => {
-    const verdict = gate([], publishedAt("2026-12-01T00:00:00.000Z"));
-    expect(verdict.action).toBe("STALE");
-    expect(verdict.reason).toBe("ABSENT");
-    expect(verdict.date).toEqual(exact("2026-12-01T00:00:00.000Z"));
-    expect(verdict.status).toBe("CONFIRMED");
+  it("keeps the clock running across a day or two of slop, and keeps the original start", () => {
+    const since = daysBefore(2);
+    const verdict = move("2026-07-21T00:00:00.000Z", { date: exact(NEW), since });
+    expect(issue(verdict, "LARGE_SHIFT")?.detail.pendingSince).toBe(since.toISOString());
+    expect(move("2026-07-21T00:00:00.000Z", { date: exact(NEW), since: daysBefore(3) }).action).toBe("PUBLISH");
   });
 
-  it("requires unanimous absence -- one live claim takes it out of G7 entirely", () => {
+  it("restarts the clock when the evidence moves to a different date", () => {
+    const verdict = move("2026-08-20T00:00:00.000Z", { date: exact(NEW), since: daysBefore(10) });
+    expect(verdict.action).toBe("FLAG");
+    expect(issue(verdict, "LARGE_SHIFT")?.detail.pendingSince).toBe(NOW.toISOString());
+  });
+
+  it("drops the move when the evidence goes back", () => {
+    const verdict = move(SHOWING, { date: exact(NEW), since: daysBefore(10) });
+    expect(verdict).toMatchObject({ action: "PUBLISH", date: exact(SHOWING) });
+    expect(verdict.issues).toEqual([]);
+  });
+
+  it("applies a move of exactly 14 days at once, and makes a longer one wait", () => {
+    expect(move("2026-07-15T00:00:00.000Z", null)).toMatchObject({ action: "PUBLISH", date: exact("2026-07-15T00:00:00.000Z") });
+    expect(move("2026-07-15T12:00:00.000Z", null).action).toBe("FLAG");
+  });
+
+  it("covers a move backwards as well as forwards", () => {
+    expect(move("2026-06-01T00:00:00.000Z", null).rule).toBe("G6");
+  });
+
+  it("is not triggered by one date narrowing the other", () => {
+    const october: CandidateDate = {
+      kind: "WINDOW",
+      granularity: "MONTH",
+      start: new Date("2026-10-01T00:00:00.000Z"),
+      end: new Date("2026-10-31T00:00:00.000Z"),
+    };
+    const day = exact("2026-10-30T00:00:00.000Z");
+    expect(gate([claim({ origin: "official", date: october })], { date: day, status: "ANNOUNCED" }).date).toEqual(october);
+    expect(gate([claim({ origin: "official", date: day })], { date: october, status: "ANNOUNCED" }).date).toEqual(day);
+  });
+
+  it("does not apply to a first date, however far out", () => {
+    const claims = [claim({ origin: "official", date: exact("2029-01-01T00:00:00.000Z") })];
+    expect(gate(claims, null).action).toBe("PUBLISH");
+    expect(gate(claims, { date: null, status: "RUMORED" }).action).toBe("PUBLISH");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// G7 -- no source stands behind the event.
+// ---------------------------------------------------------------------------
+
+describe("G7: silence never unpublishes or cancels", () => {
+  it("keeps the published date and status of an upcoming event", () => {
+    expect(gate([], publishedAt("2026-12-01T00:00:00.000Z"))).toMatchObject({
+      action: "STALE",
+      rule: "G7",
+      reason: "ABSENT",
+      date: exact("2026-12-01T00:00:00.000Z"),
+      status: "CONFIRMED",
+    });
+  });
+
+  it("keeps a released event released and a dateless rumour a rumour", () => {
+    expect(gate([], publishedAt("2026-01-01T00:00:00.000Z", "RELEASED")).status).toBe("RELEASED");
+    expect(gate([], { date: null, status: "RUMORED" })).toMatchObject({ status: "RUMORED", date: null });
+  });
+
+  it("is not reached while any claim stands, however long ago it was read", () => {
     const verdict = gate(
-      [absent({ lastSeenAt: daysBefore(90) }), claim({ origin: "retailerA", consecutiveRuns: 7 })],
+      [claim({ origin: "official", date: exact("2026-12-01T00:00:00.000Z"), seenInCurrentRun: false, lastSeenAt: daysBefore(365) })],
       publishedAt("2026-12-01T00:00:00.000Z"),
     );
-    expect(verdict.action).not.toBe("STALE");
-    expect(verdict.rule).not.toBe("G7");
+    expect(verdict).toMatchObject({ action: "PUBLISH", rule: "G1", status: "CONFIRMED" });
   });
 
-  it("never produces a delete or an archive, at any absence length", () => {
-    for (const days of [1, 14, 30, 365, 3650]) {
-      const verdict = gate([absent({ lastSeenAt: daysBefore(days) })], publishedAt("2026-12-01T00:00:00.000Z"));
-      expect(verdict.action).toBe("STALE");
-      expect(verdict.reason).toBe("ABSENT");
-      expect(verdict.status).toBe("CONFIRMED");
-      // The date is still there, whatever happened.
-      expect(verdict.date).toEqual(exact("2026-12-01T00:00:00.000Z"));
-      // And the verdict vocabulary simply has no way to express a removal.
-      expect(Object.keys(verdict)).not.toContain("delete");
-      expect(Object.keys(verdict)).not.toContain("archive");
-      expect(["PUBLISH", "HOLD", "FLAG", "STALE"]).toContain(verdict.action);
+  it("no combination of evidence ever yields CANCELLED", () => {
+    const statuses = ["RUMORED", "ANNOUNCED", "CONFIRMED", "RELEASED", "CANCELLED"] as const;
+    const claimSets = [
+      [],
+      [claim({ origin: "official" })],
+      [claim({ origin: "official", date: { kind: "TBD" } })],
+      [claim({ origin: "communityA", date: exact("2027-01-01T00:00:00.000Z") })],
+    ];
+    for (const status of statuses) {
+      for (const claims of claimSets) {
+        expect(gate(claims, publishedAt("2026-12-01T00:00:00.000Z", status)).status).not.toBe("CANCELLED");
+      }
     }
+  });
+});
+
+describe("an upcoming product removed from its official page", () => {
+  const removed = (published: PublishedState) =>
+    evaluateGate({ now: NOW, claims: [], published, origins: REGISTRY, removedFrom: ["official"] });
+
+  it("is reported as a possible cancellation without changing the event", () => {
+    const verdict = removed(publishedAt("2026-12-01T00:00:00.000Z"));
+    expect(verdict).toMatchObject({ status: "CONFIRMED", date: exact("2026-12-01T00:00:00.000Z") });
+    expect(issue(verdict, "REMOVED_FROM_OFFICIAL")?.summary).toContain("official no longer lists it");
+  });
+
+  it("is normal from release day on, or when it never had a date", () => {
+    // Official "upcoming" pages drop a product the day it ships.
+    expect(removed(publishedAt(NOW.toISOString())).issues).toEqual([]);
+    expect(removed(publishedAt("2026-05-01T00:00:00.000Z", "RELEASED")).issues).toEqual([]);
+    expect(removed({ date: null, status: "RUMORED" }).issues).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Undoing cancellations the old rule inferred.
+// ---------------------------------------------------------------------------
+
+describe("a wrongly cancelled event", () => {
+  const DATE = "2026-12-01T00:00:00.000Z";
+
+  it("recovers fully when an official claim stands", () => {
+    const verdict = gate([claim({ origin: "official", date: exact(DATE) })], publishedAt(DATE, "CANCELLED"));
+    expect(verdict).toMatchObject({ status: "CONFIRMED", date: exact(DATE) });
+  });
+
+  it("recovers on a claim that supports its date but couldn't publish it alone", () => {
+    const verdict = gate([claim({ origin: "communityA", date: exact(DATE) })], publishedAt(DATE, "CANCELLED"));
+    expect(verdict).toMatchObject({ action: "HOLD", status: "ANNOUNCED", date: exact(DATE) });
+  });
+
+  it("returns to RUMORED when nothing supports it, keeping its date", () => {
+    expect(gate([], publishedAt(DATE, "CANCELLED"))).toMatchObject({ status: "RUMORED", date: exact(DATE) });
+    const elsewhere = [claim({ origin: "communityA", date: exact("2027-03-01T00:00:00.000Z") })];
+    expect(gate(elsewhere, publishedAt(DATE, "CANCELLED")).status).toBe("RUMORED");
+  });
+
+  it("returns to RUMORED when it never had a date, still listed or not", () => {
+    const undated: PublishedState = { date: null, status: "CANCELLED" };
+    expect(gate([claim({ origin: "communityA", date: { kind: "TBD" } })], undated).status).toBe("RUMORED");
+    expect(gate([], undated).status).toBe("RUMORED");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pins left over from when admins could set them.
+// ---------------------------------------------------------------------------
+
+describe("a pinned date", () => {
+  const pinned: PublishedState = { ...publishedAt("2026-07-01T00:00:00.000Z"), pinned: true };
+
+  it("stays while the rules say something else, and starts no pending move", () => {
+    const verdict = gate([claim({ origin: "official", date: exact("2026-08-20T00:00:00.000Z") })], pinned);
+    expect(verdict).toMatchObject({ action: "HOLD", reason: "PINNED", date: pinned.date, releasePin: false });
+    expect(verdict.issues).toEqual([]);
+  });
+
+  it("is released once the rules reach the same date, and not for one merely close", () => {
+    expect(gate([claim({ origin: "official", date: exact("2026-07-02T00:00:00.000Z") })], pinned).releasePin).toBe(false);
+    const verdict = gate([claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") })], pinned);
+    expect(verdict).toMatchObject({ action: "PUBLISH", releasePin: true, date: pinned.date });
+  });
+
+  it("is not released by evidence that doesn't publish", () => {
+    expect(gate([claim({ origin: "communityA", date: exact("2026-07-01T00:00:00.000Z") })], pinned).releasePin).toBe(false);
+    expect(gate([], pinned).releasePin).toBe(false);
   });
 });
 
@@ -663,72 +777,30 @@ describe("G7: absence never unpublishes or cancels", () => {
 // ---------------------------------------------------------------------------
 
 describe("rule interactions", () => {
-  it("G5 wins over G1: a conflict is not settled by an official claim being present", () => {
-    const verdict = gate(
-      [
-        claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-        claim({ origin: "official2", date: exact("2026-08-01T00:00:00.000Z") }),
-      ],
-      publishedAt("2026-07-01T00:00:00.000Z"),
-    );
-    expect(verdict.rule).toBe("G5");
-  });
-
-  it("G5 wins over G6 when both would apply", () => {
-    // Two qualifying claims 30 days apart, and either would also be a large
-    // shift from the published date. The conflict is the more specific
-    // problem, and the one a human needs to see first.
+  it("a conflict and a big move can hold at once, and both are reported", () => {
     const verdict = gate(
       [
         claim({ origin: "official", date: exact("2026-08-01T00:00:00.000Z") }),
-        claim({ origin: "official2", date: exact("2026-09-01T00:00:00.000Z") }),
+        claim({ origin: "retailerA", date: exact("2026-07-01T00:00:00.000Z") }),
       ],
       publishedAt("2026-07-01T00:00:00.000Z"),
     );
-    expect(verdict.rule).toBe("G5");
-    expect(verdict.review?.reason).toBe("CONFLICT");
+    expect(verdict.rule).toBe("G6");
+    expect(verdict.issues.map((entry) => entry.reason).sort()).toEqual(["CONFLICT", "LARGE_SHIFT"]);
   });
 
-  it("G4 wins over G3: a speculative streak is still speculative", () => {
-    const verdict = gate([claim({ origin: "rumor", consecutiveRuns: 50 })]);
-    expect(verdict.rule).toBe("G4");
+  it("G4 wins over G3: a speculative date is still speculative however long it holds", () => {
+    expect(gate([claim({ origin: "rumor", heldDays: 50 })]).rule).toBe("G4");
   });
 
-  it("G7 wins over everything: with nothing observed there is nothing to weigh", () => {
-    const verdict = gate(
-      [claim({ origin: "official", seenInCurrentRun: false, lastSeenAt: daysBefore(1) })],
-      publishedAt("2026-12-01T00:00:00.000Z"),
-    );
-    expect(verdict.rule).toBe("G7");
-  });
-
-  it("a contradiction resets the streak, and the rebuilt streak publishes again", () => {
-    const contradicted = gate([
-      claim({ origin: "retailerA", consecutiveRuns: 9, date: exact("2026-07-01T00:00:00.000Z") }),
-      claim({ origin: "communityA", date: exact("2026-08-01T00:00:00.000Z") }),
-    ]);
-    expect(contradicted.action).toBe("HOLD");
-    expect(contradicted.streakResets).toContain("retailerA");
-
-    // Six runs after the reset: still not enough.
-    expect(gate([claim({ origin: "retailerA", consecutiveRuns: 6 })]).action).toBe("HOLD");
-    // Seventh: back in business.
-    expect(gate([claim({ origin: "retailerA", consecutiveRuns: 7 })]).action).toBe("PUBLISH");
-  });
-
-  it("an absent claim still counts against a live one for conflict purposes only when live", () => {
-    // The stale claim is not observed this run, so it cannot contradict.
-    const verdict = gate([
-      claim({ origin: "retailerA", consecutiveRuns: 7, date: exact("2026-07-01T00:00:00.000Z") }),
-      claim({
-        origin: "communityA",
-        date: exact("2026-09-01T00:00:00.000Z"),
-        seenInCurrentRun: false,
-        lastSeenAt: daysBefore(20),
-      }),
-    ]);
-    expect(verdict.action).toBe("PUBLISH");
-    expect(verdict.rule).toBe("G3");
+  it("a standing claim counts the same as one read this run", () => {
+    const claims = (seenInCurrentRun: boolean) => [
+      claim({ origin: "retailerA", heldDays: 7, date: exact("2026-07-01T00:00:00.000Z") }),
+      claim({ origin: "communityA", date: exact("2026-07-01T00:00:00.000Z"), seenInCurrentRun, lastSeenAt: daysBefore(20) }),
+    ];
+    const [read, standing] = [gate(claims(true)), gate(claims(false))];
+    expect(standing.rule).toBe("G2");
+    expect({ ...standing, issues: [] }).toEqual({ ...read, issues: [] });
   });
 });
 
@@ -754,11 +826,11 @@ describe("confidence is a display signal, never the visibility decision", () => 
     expect(verdict.date).toBeNull();
   });
 
-  it("still reports a confidence on a flagged conflict, for review-queue ranking", () => {
+  it("still reports a confidence while a big move waits", () => {
     const verdict = gate(
       [
-        claim({ origin: "official", date: exact("2026-07-01T00:00:00.000Z") }),
-        claim({ origin: "official2", date: exact("2026-08-01T00:00:00.000Z") }),
+        claim({ origin: "official", date: exact("2026-08-01T00:00:00.000Z") }),
+        claim({ origin: "retailerA", date: exact("2026-07-01T00:00:00.000Z") }),
       ],
       publishedAt("2026-07-01T00:00:00.000Z"),
     );
@@ -784,9 +856,9 @@ describe("confidence is a display signal, never the visibility decision", () => 
 describe("determinism", () => {
   it("returns an identical verdict for the same inputs in a different order", () => {
     const claims = [
-      claim({ origin: "retailerA", date: exact("2026-07-01T00:00:00.000Z"), consecutiveRuns: 3 }),
-      claim({ origin: "communityA", date: exact("2026-07-02T00:00:00.000Z"), consecutiveRuns: 5 }),
-      claim({ origin: "communityB", date: exact("2026-07-01T00:00:00.000Z"), consecutiveRuns: 2 }),
+      claim({ origin: "retailerA", date: exact("2026-07-01T00:00:00.000Z"), heldDays: 3 }),
+      claim({ origin: "communityA", date: exact("2026-07-02T00:00:00.000Z"), heldDays: 5 }),
+      claim({ origin: "communityB", date: exact("2026-07-01T00:00:00.000Z"), heldDays: 2 }),
     ];
     const a = gate(claims, publishedAt("2026-07-01T00:00:00.000Z"));
     const b = gate([...claims].reverse(), publishedAt("2026-07-01T00:00:00.000Z"));
@@ -970,10 +1042,7 @@ describe("a released event keeps its status while its sources restate the same p
   });
 
   it("holds RELEASED through an absence, as it holds any status", () => {
-    const verdict = gate(
-      [claim({ origin: "official", date: exact(RELEASE_DAY), seenInCurrentRun: false, lastSeenAt: daysBefore(30) })],
-      publishedAt(RELEASE_DAY, "RELEASED"),
-    );
+    const verdict = gate([], publishedAt(RELEASE_DAY, "RELEASED"));
     expect(verdict.action).toBe("STALE");
     expect(verdict.status).toBe("RELEASED");
   });
@@ -1007,7 +1076,7 @@ describe("Lorcana's split shelf and local-store dates, as tcgcsv.ts now emits th
     expect(verdict.date).toEqual(exact(LOCAL));
   });
 
-  it("corrects an already-published early date by the one-week gap, without tripping the large-shift flag", () => {
+  it("corrects an already-published early date by the one-week gap, without tripping the big-move wait", () => {
     // Set 13 was published at the local-store date. The corrected claim is 7 days
     // later, inside GATE_THRESHOLDS.largeShiftDays.
     const verdict = gate(
@@ -1019,13 +1088,13 @@ describe("Lorcana's split shelf and local-store dates, as tcgcsv.ts now emits th
     expect(GATE_THRESHOLDS.largeShiftDays).toBeGreaterThan(7);
   });
 
-  it("still flags rather than publishes if TCGplayer ever lists the set at its wide date", () => {
+  it("keeps the showing date if TCGplayer ever lists the set at its wide date", () => {
     // +7 days on a date that was already the wide one lands a week after
     // Wikipedia's, so the two disagree and the gate holds -- the safety net the
     // shelf-claim offset relies on.
     const verdict = gate(
       [
-        claim({ origin: "retailerA", date: exact("2026-10-30T00:00:00.000Z"), consecutiveRuns: 1 }),
+        claim({ origin: "retailerA", date: exact("2026-10-30T00:00:00.000Z"), heldDays: 1 }),
         claim({ origin: "communityA", date: exact(WIDE) }),
       ],
       publishedAt(WIDE, "CONFIRMED"),
@@ -1065,13 +1134,13 @@ describe("an exact date inside a published window is a refinement, not a large s
     }
   });
 
-  it("still flags a date well outside the window, which is a genuine move", () => {
+  it("holds back a date well outside the window, which is a genuine move", () => {
     const verdict = gate(twoAgreeing("2027-02-05T00:00:00.000Z"), { date: QUARTER, status: "RUMORED" });
     expect(verdict.action).toBe("FLAG");
     expect(verdict.reason).toBe("LARGE_SHIFT");
   });
 
-  it("still flags a date one day past the window's end", () => {
+  it("holds back a date one day past the window's end", () => {
     const verdict = gate(twoAgreeing("2027-01-20T00:00:00.000Z"), { date: QUARTER, status: "RUMORED" });
     expect(verdict.action).toBe("FLAG");
   });

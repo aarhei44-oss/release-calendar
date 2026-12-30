@@ -278,6 +278,7 @@ export const bandaiUnionArenaProvider: Provider = {
   origin: ORIGIN,
   tier: "OFFICIAL",
   games: [GAME],
+  parserVersion: 1,
   fetch: fetchBandaiUnionArena,
   parse: parseBandaiUnionArena,
 };

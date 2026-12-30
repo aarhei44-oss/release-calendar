@@ -183,6 +183,7 @@ export const scryfallProvider: Provider = {
   origin: "scryfall",
   tier: "COMMUNITY",
   games: [GAME],
+  parserVersion: 1,
   fetch: fetchScryfall,
   parse: parseScryfall,
 };

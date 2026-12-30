@@ -459,6 +459,7 @@ export const wizardsWpnProvider: Provider = {
   origin: ORIGIN,
   tier: "OFFICIAL",
   games: [GAME],
+  parserVersion: 1,
   fetch: fetchWizardsWpn,
   parse: parseWizardsWpn,
 };

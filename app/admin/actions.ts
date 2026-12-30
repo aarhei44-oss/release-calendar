@@ -161,8 +161,8 @@ export async function triggerRetentionCleanup() {
 }
 
 // ---------------------------------------------------------------------------
-// v2 ingest pipeline (lib/ingest) -- provider health, replay/retry, review
-// queue. Same requireAdmin gate and same withActionLogging wrapper as
+// v2 ingest pipeline (lib/ingest) -- provider health, replay/retry,
+// decision log. Same requireAdmin gate and same withActionLogging wrapper as
 // everything above; no second auth mechanism.
 // ---------------------------------------------------------------------------
 
@@ -210,37 +210,10 @@ export async function triggerFreshnessCheck() {
   });
 }
 
-export async function listReviewQueue() {
-  return withActionLogging("admin.listReviewQueue", async () => {
+export async function listDecisionLog() {
+  return withActionLogging("admin.listDecisionLog", async () => {
     await requireAdmin();
-    return adminRepo.listReviewQueue();
-  });
-}
-
-export async function countOpenReviewItems() {
-  return withActionLogging("admin.countOpenReviewItems", async () => {
-    await requireAdmin();
-    return adminRepo.countOpenReviewItems();
-  });
-}
-
-/**
- * Resolves one review item.
- *
- * The resolution is parsed rather than trusted: it arrives from a client
- * component, and "accept claim #3" writes a date onto a live event and pins it
- * against future scans, so the shape is checked before it reaches the repo.
- */
-const reviewResolutionSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("accept"), claimIndex: z.number().int().min(0), note: z.string().max(500).optional() }),
-  z.object({ kind: z.literal("keep"), note: z.string().max(500).optional() }),
-  z.object({ kind: z.literal("dismiss"), note: z.string().max(500).optional() }),
-]);
-
-export async function resolveReviewItem(itemId: string, resolution: z.input<typeof reviewResolutionSchema>) {
-  return withActionLogging("admin.resolveReviewItem", async () => {
-    await requireAdmin();
-    return adminRepo.resolveReviewItem(idSchema.parse(itemId), reviewResolutionSchema.parse(resolution));
+    return adminRepo.listDecisionLog();
   });
 }
 

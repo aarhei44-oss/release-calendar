@@ -31,16 +31,12 @@ import { dispatchAdminAlarm } from "@/lib/notifications/dispatch";
  *    retry window and is structural -- a changed URL, a changed page shape, a
  *    block. 48 hours is the smallest threshold that does not fire on one bad
  *    night.
- *  - repeatAfterHours: an outage stays true on every subsequent run, so
- *    without a repeat window an ongoing problem mails an admin daily until
- *    they filter the sender. One reminder a day after the first is enough to
- *    stay visible without becoming noise.
+ *
+ * There is no repeat: an outage is announced when it starts and when it ends.
  */
 export const FRESHNESS_THRESHOLDS = {
   /** Hours since a provider last returned OK or NOT_MODIFIED before it alarms. */
   staleAfterHours: 48,
-  /** Hours before a still-unrecovered provider alarms again. */
-  repeatAfterHours: 24,
 } as const;
 
 /** Convenience alias for the single number most callers (and the System tab) care about. */
@@ -108,6 +104,8 @@ export type FreshnessAlarmResult = {
   suppressed: string[];
   /** Providers whose standing alarm was cleared because they came back. */
   recovered: string[];
+  /** One readable line per provider in `alarmed`. */
+  alarmLines: string[];
 };
 
 function describeStale(freshness: ProviderFreshness): string {
@@ -127,14 +125,17 @@ function describeStale(freshness: ProviderFreshness): string {
  * notification, not ten -- which is the difference between an alarm and a
  * nuisance an operator learns to filter.
  *
+ * An ingest run passes `notify: false` and puts the result in its own single
+ * message (lib/ingest/alerts.ts); on its own, the pass sends one itself.
+ *
  * Best-effort throughout: this is observability, and it must never be able to
  * fail an ingest run that otherwise worked.
  */
 export async function runProviderFreshnessAlarmPass(
-  options: { now?: Date } = {},
+  options: { now?: Date; notify?: boolean } = {},
 ): Promise<FreshnessAlarmResult> {
   const now = options.now ?? new Date();
-  const result: FreshnessAlarmResult = { checked: 0, stale: [], alarmed: [], suppressed: [], recovered: [] };
+  const result: FreshnessAlarmResult = { checked: 0, stale: [], alarmed: [], suppressed: [], recovered: [], alarmLines: [] };
 
   const timestamps = await ingestRepo.getProviderRunTimestamps();
   const freshness = evaluateFreshness(timestamps, now);
@@ -158,27 +159,23 @@ export async function runProviderFreshnessAlarmPass(
     result.stale.push(provider.providerKey);
 
     if (standing) {
-      const hoursSinceNotified = (now.getTime() - standing.notifiedAt.getTime()) / MS_PER_HOUR;
-      if (hoursSinceNotified < FRESHNESS_THRESHOLDS.repeatAfterHours) {
-        result.suppressed.push(provider.providerKey);
-        continue;
-      }
+      result.suppressed.push(provider.providerKey);
+      continue;
     }
 
     await ingestRepo.raiseProviderAlarm({
       providerKey: provider.providerKey,
-      // Keep the original opening time across a repeat notification: "stale
-      // since Tuesday" is the useful fact, and resetting it every reminder
-      // would make a week-long outage look like it started an hour ago.
-      openedAt: standing?.openedAt ?? now,
+      openedAt: now,
       notifiedAt: now,
       lastOkAt: provider.lastOkAt,
     });
     result.alarmed.push(provider.providerKey);
+    result.alarmLines.push(describeStale(provider));
     newlyAlarmed.push(provider);
   }
 
-  if (newlyAlarmed.length > 0) {
+  const notify = options.notify ?? true;
+  if (notify && newlyAlarmed.length > 0) {
     await dispatchAdminAlarm({
       subject:
         newlyAlarmed.length === 1
@@ -186,14 +183,14 @@ export async function runProviderFreshnessAlarmPass(
           : `Release Watcher: ${newlyAlarmed.length} providers have gone quiet`,
       body: [
         `No successful fetch in ${FRESHNESS_THRESHOLDS.staleAfterHours}h from:`,
-        ...newlyAlarmed.map((provider) => `- ${describeStale(provider)}`),
+        ...result.alarmLines.map((line) => `- ${line}`),
         "",
         "Check the admin System tab for per-run provider status, and use Retry failed to re-fetch.",
       ].join("\n"),
     });
   }
 
-  if (result.recovered.length > 0) {
+  if (notify && result.recovered.length > 0) {
     // A recovery is worth saying out loud too: an operator who was told about
     // an outage has no other way to learn it ended, and silence reads the same
     // as "still broken".

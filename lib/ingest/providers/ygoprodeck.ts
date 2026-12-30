@@ -16,7 +16,7 @@ import type { FetchContext, Provider } from "./types";
  * YGOPRODeck's card-set index -- every Yu-Gi-Oh! set in one JSON array.
  *
  * Gives Yu-Gi-Oh! a second origin alongside tcgcsv, which is what lets a
- * Yu-Gi-Oh date satisfy gate rule G2 instead of waiting seven runs for G3.
+ * Yu-Gi-Oh date satisfy gate rule G2 instead of waiting seven days for G3.
  * COMMUNITY tier, declared in ORIGINS as deriving from konami-official, so it
  * never counts as an independent check on Konami's own feed.
  */
@@ -147,6 +147,7 @@ export const ygoprodeckProvider: Provider = {
   origin: "ygoprodeck",
   tier: "COMMUNITY",
   games: [GAME],
+  parserVersion: 1,
   fetch: fetchYgoprodeck,
   parse: parseYgoprodeck,
 };
