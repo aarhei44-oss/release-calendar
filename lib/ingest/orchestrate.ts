@@ -17,7 +17,9 @@ import { findReturning, runMonthlyCleanup } from "./cleanup";
 import { isRecentEnough } from "./cutoff";
 import { derivePrereleaseEvents } from "./derivePrereleases";
 import { evaluateGate } from "./gate";
-import { collectAmbiguousCodes, normalizeSetCode, resolveSetIdentity } from "./identity";
+import { collectAmbiguousCodes, collectListedIds, normalizeSetCode, resolveSetIdentity } from "./identity";
+import { mergeDuplicateProducts } from "./merge";
+import { chooseNaming } from "./naming";
 import { normalizePayload, normalizeRun } from "./normalize";
 import { runReleaseLifecycle, type ReleasedEvent } from "./releaseLifecycle";
 import { toScanChanges } from "./notifications";
@@ -97,6 +99,8 @@ export type IngestTotals = {
   claimsWritten: number;
   reviewItemsOpened: number;
   productSetsCreated: number;
+  /** Duplicate products merged into another one (lib/ingest/merge.ts). */
+  productSetsMerged: number;
   /**
    * Sets whose image/description was filled in this run (see enrichProductSet).
    * Expected to spike once on the first run after a new origin starts supplying
@@ -143,6 +147,7 @@ export function emptyTotals(): IngestTotals {
     claimsWritten: 0,
     reviewItemsOpened: 0,
     productSetsCreated: 0,
+    productSetsMerged: 0,
     productSetsEnriched: 0,
     prereleasesDerived: 0,
     prereleasesRetracted: 0,
@@ -453,6 +458,7 @@ export async function runStagesFromPayloads(params: {
     claimsWritten: 0,
     reviewItemsOpened: 0,
     productSetsCreated: 0,
+    productSetsMerged: 0,
     productSetsEnriched: 0,
     prereleasesDerived: 0,
     prereleasesRetracted: 0,
@@ -547,12 +553,6 @@ export async function runStagesFromPayloads(params: {
   const items: ApplyItem[] = [];
   const installIds = installs.map((install) => install.id);
 
-  // Shelf dates as they stand going into this run, so gate rule G8 has an
-  // anchor even for a product whose shelf date nothing reported this time.
-  // Overlaid below with this run's own shelf verdicts, which is why the groups
-  // are gated shelf-first.
-  const shelfAnchors = await loadShelfAnchors(installIds);
-
   // ---- Stage 3, per install: Identity ----
   const work: GateWork[] = [];
   const readsByInstall = new Map<string, InstallReads>();
@@ -578,11 +578,32 @@ export async function runStagesFromPayloads(params: {
     const current = forInstall.filter(
       (candidate) => isRecentEnough(candidate.date, now) && !returning.has(candidate),
     );
+    // Before matching, so tonight's listings land on the merged product. Its
+    // events are then judged on both products' standing claims.
+    const merges = await mergeDuplicateProducts({
+      installId: install.id,
+      candidates: current,
+      loadContext: () => ingestRepo.getIdentityContext(install.id),
+      now,
+    });
+    totals.productSetsMerged += merges.merged;
+    totals.errors += merges.errors;
     if (current.length === 0) continue;
 
-    const resolved = await resolveInstallCandidates(install.id, current, totals);
-    for (const group of groupResolvedCandidates(resolved).values()) work.push({ install, group });
+    const { resolved, newlyPinned } = await resolveInstallCandidates(install.id, current, totals);
+    // Checked again, because a merge or a match can show a listing to be another
+    // id of a product whose release was deleted for its age.
+    await cleanupRepo.rememberForNewPins(newlyPinned, now);
+    const returningToo = findReturning(resolved, await cleanupRepo.listDeletedReleases(), now);
+    const accepted = resolved.filter((candidate) => !returningToo.has(candidate));
+    for (const group of groupResolvedCandidates(accepted).values()) work.push({ install, group });
   }
+
+  // Shelf dates as they stand going into the gate, so rule G8 has an anchor even
+  // for a product whose shelf date nothing reported this time. Overlaid below
+  // with this run's own shelf verdicts, which is why the groups are gated
+  // shelf-first.
+  const shelfAnchors = await loadShelfAnchors(installIds);
 
   // Every other live event is judged too, on the claims that still stand. That
   // is what keeps an official date in place on a night its page didn't change,
@@ -686,7 +707,9 @@ export async function runStagesFromPayloads(params: {
       tcgProfileInstallId: install.id,
       origins: [...byOrigin].filter(([, origin]) => origin.readNow).map(([origin]) => origin),
       restated: new Set(
-        items.flatMap((item) => item.claims.map((claim) => `${claim.origin}\0${item.releaseEventId}`)),
+        items.flatMap((item) =>
+          item.claims.map((claim) => `${claim.origin}\0${item.releaseEventId}\0${claim.entry ?? 0}`),
+        ),
       ),
     });
     for (const { provider, payloadRunId } of readNow) {
@@ -1044,12 +1067,15 @@ async function enrichFromUnchangedProviders(params: {
   }
 }
 
-/** Stage 3 for one install: resolve every candidate, creating and pinning sets that are genuinely new. */
+/**
+ * Stage 3 for one install: resolve every candidate, creating and pinning sets
+ * that are genuinely new, then bring names and invented codes up to date.
+ */
 async function resolveInstallCandidates(
   installId: string,
   candidates: Candidate[],
   totals: StageTotals,
-): Promise<ResolvedCandidate[]> {
+): Promise<{ resolved: ResolvedCandidate[]; /** Products that gained a source id they didn't have. */ newlyPinned: string[] }> {
   const stored = await ingestRepo.getIdentityContext(installId);
   // Which codes this run must not use as identity keys, computed from the run's
   // own candidates rather than from the database. The distinction matters most
@@ -1057,8 +1083,14 @@ async function resolveInstallCandidates(
   // all nine POP Series sets in one payload, and without this the first of them
   // would create a set that the other eight then merged into. The database-side
   // guard in buildCodeIndex only sees duplicates that have already been stored.
-  const context = { ...stored, ambiguousCodes: collectAmbiguousCodes(candidates) };
+  const context = {
+    ...stored,
+    ambiguousCodes: collectAmbiguousCodes(candidates),
+    listedIds: collectListedIds(candidates),
+  };
   const resolved: ResolvedCandidate[] = [];
+  const pinned = new Set(stored.identities.map(({ origin, externalId }) => `${origin}\0${externalId}`));
+  const newlyPinned = new Set<string>();
 
   for (const candidate of candidates) {
     let resolution = resolveSetIdentity(candidate, context);
@@ -1083,8 +1115,8 @@ async function resolveInstallCandidates(
       // already claimed the code, say): a create is never allowed to find out
       // about a duplicate by throwing.
       const normalizedCode = candidate.code ? normalizeSetCode(candidate.code) : null;
-      const codeIsAmbiguous = normalizedCode !== null && context.ambiguousCodes?.has(normalizedCode) === true;
-      const codeAlreadyTaken = candidate.code !== null && context.sets.some((set) => set.code === candidate.code);
+      const codeIsAmbiguous = normalizedCode !== null && context.ambiguousCodes.has(normalizedCode);
+      const codeAlreadyTaken = candidate.code !== null && context.takenCodes.has(candidate.code);
       const codeIsSynthetic = candidate.code == null || codeIsAmbiguous || codeAlreadyTaken;
       const code = codeIsSynthetic ? synthesizeProductSetCode(candidate.name) : candidate.code!;
       const created = await ingestRepo.createProductSet({
@@ -1097,9 +1129,10 @@ async function resolveInstallCandidates(
         imageKind: candidate.imageKind,
       });
       totals.productSetsCreated += 1;
+      context.takenCodes.add(created.code);
       // Extend the in-memory context so a second candidate for the same new
       // product, later in this same batch, matches the set we just made
-      // instead of creating a twin the dedup pass would have to clean up.
+      // instead of creating a twin.
       // The code goes in too, so the very next candidate can resolve by code
       // rather than falling back to the name heuristics -- unless it's
       // synthetic, in which case buildCodeIndex ignores it for the same
@@ -1107,6 +1140,8 @@ async function resolveInstallCandidates(
       context.sets.push({
         id: created.id,
         name: created.name,
+        nameOrigin: created.nameOrigin,
+        archivedAt: null,
         code: created.code,
         codeIsSynthetic: created.codeIsSynthetic,
         imageUrl: created.imageUrl,
@@ -1127,14 +1162,31 @@ async function resolveInstallCandidates(
     // rather than re-running the name heuristics -- including ids matched by
     // name this time, which is how a fuzzy match becomes a permanent fact.
     for (const [origin, externalId] of Object.entries(candidate.externalIds)) {
+      if (pinned.has(`${origin}\0${externalId}`)) continue;
+      pinned.add(`${origin}\0${externalId}`);
       await ingestRepo.recordSetIdentity({ productSetId, origin, externalId });
       context.identities.push({ origin, externalId, productSetId });
+      newlyPinned.add(productSetId);
     }
 
     resolved.push({ ...candidate, resolution, tier: tierFor(candidate.origin) });
   }
 
-  return resolved;
+  // Once every listing is in, so the best source names a product whatever order
+  // they came in.
+  const listings = new Map<string, ResolvedCandidate[]>();
+  for (const candidate of resolved) {
+    const id = candidate.resolution.productSetId as string;
+    listings.set(id, [...(listings.get(id) ?? []), candidate]);
+  }
+  for (const set of context.sets) {
+    const change = chooseNaming({ set, listings: listings.get(set.id) ?? [], ...context });
+    if (!change) continue;
+    await ingestRepo.updateProductSetNaming(set.id, change);
+    if (change.code) context.takenCodes.add(change.code);
+  }
+
+  return { resolved, newlyPinned: [...newlyPinned] };
 }
 
 /**
@@ -1297,7 +1349,7 @@ async function gateGroup(params: {
   const before = created ? null : await ingestRepo.getPublishedState(releaseEventId);
   const history = created ? [] : await ingestRepo.getClaimHistoryForEvent(releaseEventId);
 
-  const { claims, removedFrom } = buildStandingClaims({
+  const { claims, observed, removedFrom } = buildStandingClaims({
     history,
     observed: group.entries.map((entry) => ({
       origin: entry.origin,
@@ -1306,6 +1358,7 @@ async function gateGroup(params: {
       url: entry.url ?? "",
     })),
     reads,
+    showing: before?.date ?? null,
     now,
   });
   const openItems = params.openItems.get(releaseEventId) ?? [];
@@ -1324,9 +1377,14 @@ async function gateGroup(params: {
     before,
     verdict,
     openItems,
-    claims: claims
-      .filter((claim) => claim.seenInCurrentRun)
-      .map(({ origin, tier, date, url, heldSince }) => ({ origin, tier, date, url: url ?? "", heldSince })),
+    claims: observed.map(({ origin, tier, date, url, heldSince, entry }) => ({
+      origin,
+      tier,
+      date,
+      url: url ?? "",
+      heldSince,
+      entry,
+    })),
   };
 }
 

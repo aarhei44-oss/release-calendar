@@ -39,7 +39,13 @@ export async function generateProductSetSlug(
       where: { tcgProfileInstallId, slug: candidate },
       select: { id: true },
     });
-    if (!existing) return candidate;
+    if (existing) continue;
+    // An address that redirects since a merge keeps pointing where it does.
+    const redirect = await db.productMerge.findFirst({
+      where: { tcgProfileInstallId, fromSlug: candidate },
+      select: { id: true },
+    });
+    if (!redirect) return candidate;
   }
 
   const fallbackBase = base || "set";

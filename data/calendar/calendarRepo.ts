@@ -309,6 +309,19 @@ export async function getProductSetByGameAndSlug(gameSlug: string, setSlug: stri
   });
 }
 
+/** Where the page of a product that was merged into another now lives, or null if the address was never one. */
+export async function getMergedProductSlug(gameSlug: string, setSlug: string): Promise<string | null> {
+  const merge = await prisma.productMerge.findFirst({
+    where: {
+      fromSlug: setSlug,
+      install: { enabled: true, package: { slug: gameSlug } },
+      productSet: { archivedAt: null },
+    },
+    select: { productSet: { select: { slug: true } } },
+  });
+  return merge?.productSet.slug ?? null;
+}
+
 export async function getEventDetail(eventId: string) {
   return prisma.releaseEvent.findUnique({
     where: { id: eventId },

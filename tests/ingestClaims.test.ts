@@ -43,11 +43,17 @@ const readNow = (...previous: string[]): OriginReads => ({ readNow: true, standi
 /** The page was not read this run; the claims of `runs` stand. */
 const notRead = (...runs: string[]): OriginReads => ({ readNow: false, standingRunIds: runs, previousRunIds: runs });
 
-function build(params: { history?: StoredClaim[]; observed?: ObservedClaim[]; reads?: Record<string, OriginReads> }) {
+function build(params: {
+  history?: StoredClaim[];
+  observed?: ObservedClaim[];
+  reads?: Record<string, OriginReads>;
+  showing?: CandidateDate;
+}) {
   return buildStandingClaims({
     history: params.history ?? [],
     observed: params.observed ?? [],
     reads: new Map(Object.entries(params.reads ?? {})),
+    showing: params.showing,
     now: NOW,
   });
 }
@@ -102,7 +108,7 @@ describe("a source's last word stands until its page is read again", () => {
   });
 
   it("neither keeps nor withdraws a claim whose source was never read", () => {
-    expect(build({ history: [stored({ scanRunId: "r1" })] })).toEqual({ claims: [], removedFrom: [] });
+    expect(build({ history: [stored({ scanRunId: "r1" })] })).toEqual({ claims: [], observed: [], removedFrom: [] });
   });
 });
 
@@ -138,7 +144,51 @@ describe("how long a date has held", () => {
 });
 
 describe("one source listing the same event twice", () => {
-  it("is one claim: what it said last time, whatever the page order", () => {
+  it("stores both dates, numbered the same way whatever the page order", () => {
+    const twice = [observed(), observed({ date: exact("2026-12-04") }), observed()];
+    for (const order of [twice, [...twice].reverse()]) {
+      const result = build({ observed: order, reads: { official: readNow() } });
+      expect(result.observed.map((claim) => [claim.entry, claim.date])).toEqual([
+        [0, exact("2026-11-06")],
+        [1, exact("2026-12-04")],
+      ]);
+      expect(result.claims).toHaveLength(1);
+    }
+  });
+
+  it("weighs the date another independent source supports, over the one showing", () => {
+    const { claims } = build({
+      observed: [
+        observed(),
+        observed({ date: exact("2026-12-04") }),
+        observed({ origin: "tcgplayer", tier: "RETAILER", date: exact("2026-12-05") }),
+      ],
+      reads: { official: readNow(), tcgplayer: readNow() },
+      showing: exact("2026-11-06"),
+    });
+    expect(claims.find((claim) => claim.origin === "official")?.date).toEqual(exact("2026-12-04"));
+  });
+
+  it("weighs the date showing when no other source settles it, and keeps both held dates and both standing", () => {
+    const history = [
+      stored({ scanRunId: "r1", heldSince: day("2026-05-01") }),
+      stored({ scanRunId: "r1", heldSince: day("2026-05-20"), dateExact: day("2026-12-04") }),
+    ];
+    const reread = build({
+      history,
+      observed: [observed(), observed({ date: exact("2026-12-04") })],
+      reads: { official: readNow("r1") },
+      showing: exact("2026-12-04"),
+    });
+    expect(reread.claims).toMatchObject([{ date: exact("2026-12-04"), heldSince: day("2026-05-20") }]);
+    expect(reread.observed.map((claim) => claim.heldSince)).toEqual([day("2026-05-01"), day("2026-05-20")]);
+
+    const unread = build({ history, reads: { official: notRead("r1") }, showing: exact("2026-12-04") });
+    expect(unread.claims).toMatchObject([{ date: exact("2026-12-04"), seenInCurrentRun: false }]);
+    expect(unread.observed).toEqual([]);
+  });
+
+  it("is weighed as one claim: what it said last time, whatever the page order", () => {
     const history = [stored({ scanRunId: "r1" })];
     const twice = [observed(), observed({ date: exact("2026-12-04") })];
     for (const order of [twice, [...twice].reverse()]) {

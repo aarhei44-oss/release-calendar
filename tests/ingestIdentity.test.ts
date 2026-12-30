@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   collectAmbiguousCodes,
+  collectListedIds,
   isPlaceholderName,
   normalizeSetCode,
   resolveSetIdentity,
@@ -388,6 +389,51 @@ describe("resolveSetIdentity: code matching", () => {
     };
     const result = resolveSetIdentity(candidate({ name: "Unrelated Name", code: "SYNABC123" }), context);
     expect(result.matchedBy).toBe("new");
+  });
+});
+
+describe("resolveSetIdentity: a stored set whose code was invented", () => {
+  const synthetic: ExistingProductSet = {
+    id: "set-syn",
+    name: "Nauctis: The Sunken Realm",
+    code: "SYN-NAUCTIS-1234ABCD",
+    codeIsSynthetic: true,
+  };
+  const wiki = { origin: "wikipedia", externalId: "Nauctis: The Sunken Realm", productSetId: "set-syn" };
+  const withSet = (overrides: Partial<IdentityContext> = {}): IdentityContext => ({ sets: [synthetic], identities: [wiki], ...overrides });
+
+  it("matches a source with a real code by exact name", () => {
+    const result = resolveSetIdentity(candidate({ name: "Nauctis: The Sunken Realm", code: "NAU" }), withSet());
+    expect(result).toMatchObject({ productSetId: "set-syn", matchedBy: "name" });
+  });
+
+  it("does not match a merely similar name that has a real code of its own", () => {
+    for (const name of ["Nauctis: The Sunken Realm Commander", "Nauctis: The Sunken Realm (Collector Edition)"]) {
+      expect(resolveSetIdentity(candidate({ name, code: "NAC" }), withSet()).matchedBy).toBe("new");
+    }
+  });
+
+  it("still lets a code printed in the set's own name veto the match", () => {
+    const sets = [{ ...synthetic, name: "OP-13 Royal Blood" }];
+    expect(resolveSetIdentity(candidate({ name: "Royal Blood", code: "OP-14" }), withSet({ sets })).matchedBy).toBe("new");
+    expect(resolveSetIdentity(candidate({ name: "Royal Blood", code: "OP13" }), withSet({ sets })).productSetId).toBe("set-syn");
+  });
+
+  it("does not match when the candidate's own source knows the set as another product", () => {
+    const nau = candidate({ name: "Nauctis: The Sunken Realm", code: "NAU", externalIds: { tcgplayer: "2" } });
+    // A permanent id says so on its own.
+    const pinned = [{ origin: "tcgplayer", externalId: "1", productSetId: "set-syn" }];
+    expect(resolveSetIdentity(nau, withSet({ identities: pinned })).matchedBy).toBe("new");
+
+    // An id built from the row's name or code says so only while both are listed.
+    const row = {
+      ...candidate({ name: "Nauctis: The Sunken Realm", code: "NAU", origin: "wikipedia", externalIds: { wikipedia: "NAU" } }),
+      type: "SHELF" as const,
+      region: "GLOBAL" as const,
+    };
+    expect(resolveSetIdentity(row, withSet({ listedIds: collectListedIds([row]) })).productSetId).toBe("set-syn");
+    const both = collectListedIds([row, { ...row, externalIds: { wikipedia: wiki.externalId } }]);
+    expect(resolveSetIdentity(row, withSet({ listedIds: both })).matchedBy).toBe("new");
   });
 });
 

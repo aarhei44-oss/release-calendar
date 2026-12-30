@@ -41,6 +41,8 @@ export type ClaimWrite = {
   confidenceWeight?: number;
   /** When this origin started saying this date (lib/ingest/claims.ts). */
   heldSince: Date;
+  /** Numbers the dates of a source that listed the event more than once. 0 when omitted. */
+  entry?: number;
 };
 
 /** An open decision-log row, as much of it as Apply needs. */
@@ -147,6 +149,7 @@ async function applyOne(
       host: claim.host ?? safeHostname(claim.url),
       date: claim.date,
       heldSince: claim.heldSince,
+      entry: claim.entry ?? 0,
       now,
     });
     result.claimsWritten += 1;

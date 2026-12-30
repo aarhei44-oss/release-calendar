@@ -143,6 +143,39 @@ async function rememberDeleted(tx: Prisma.TransactionClient, eventIds: string[],
   }
 }
 
+/**
+ * Extends what is remembered about one product to every source id it now has,
+ * after a merge or a new pin gave it more. Otherwise a source listing the
+ * deleted release under one of those would bring it back. Kinds of release the
+ * product has live again are left alone.
+ */
+export async function rememberForAllPins(tx: Prisma.TransactionClient, productSetId: string, now: Date) {
+  const pins = await tx.setIdentity.findMany({ where: { productSetId }, select: { origin: true, externalId: true } });
+  if (pins.length === 0) return;
+  const deleted = await tx.deletedRelease.findMany({
+    where: { OR: pins },
+    select: { type: true, region: true },
+    distinct: ["type", "region"],
+  });
+  for (const { type, region } of deleted) {
+    if ((await tx.releaseEvent.count({ where: { productSetId, type, region, archivedAt: null } })) > 0) continue;
+    for (const pin of pins) {
+      const key = { ...pin, type, region };
+      await tx.deletedRelease.upsert({
+        where: { origin_externalId_type_region: key },
+        update: {},
+        create: { ...key, deletedAt: now },
+      });
+    }
+  }
+}
+
+export async function rememberForNewPins(productSetIds: string[], now: Date) {
+  for (const productSetId of productSetIds) {
+    await prisma.$transaction((tx) => rememberForAllPins(tx, productSetId, now));
+  }
+}
+
 export async function listDeletedReleases() {
   return prisma.deletedRelease.findMany({ select: { origin: true, externalId: true, type: true, region: true } });
 }

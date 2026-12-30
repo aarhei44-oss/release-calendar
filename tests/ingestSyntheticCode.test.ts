@@ -12,8 +12,9 @@ import type { Candidate } from "@/lib/ingest/types";
  * source has published a code for it yet. orchestrate.ts invents one
  * (synthesizeProductSetCode) rather than blocking the run, and marks it
  * codeIsSynthetic so identity.ts's code tier never treats the invention as a
- * fact a source printed (see the "never matches a stored set's synthetic
- * code" case in ingestIdentity.test.ts for the matching-side guarantee).
+ * fact a source printed, and replaces it once a source gives a real one
+ * (tests/ingestMerge.test.ts). For matching, see the "never matches a stored set's synthetic
+ * code" case in ingestIdentity.test.ts.
  */
 
 const GAME_SLUG = `ingest-synthetic-code-test-${crypto.randomUUID()}`;

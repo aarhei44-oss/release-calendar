@@ -1,5 +1,15 @@
 import type { SourceTier, WindowGranularity } from "@/app/generated/prisma/client";
-import { isSameDate, type CandidateDate, type ClaimRecord, type Origin } from "./types";
+import { GATE_THRESHOLDS } from "./gate";
+import {
+  ORIGINS,
+  dateGapDays,
+  datesAgreeWithin,
+  isSameDate,
+  originsAreIndependent,
+  type CandidateDate,
+  type ClaimRecord,
+  type Origin,
+} from "./types";
 
 /**
  * Works out what each source currently says about one event, from its stored
@@ -10,6 +20,10 @@ import { isSameDate, type CandidateDate, type ClaimRecord, type Origin } from ".
  * read this run (page unchanged, blocked, or unparseable) and the claim came
  * from its last successful read. A source that *was* read and no longer lists
  * the product has withdrawn its claim.
+ *
+ * A source can list the same event more than once with different dates. Each is
+ * stored as its own claim, and one of them is weighed (see weighedEntry), so a
+ * source never counts twice and never loses what it said.
  *
  * Pure, so the rules are testable without a database.
  */
@@ -85,34 +99,62 @@ function heldSinceFromHistory(claims: StoredClaim[]): Date {
   return since;
 }
 
-function latest(claims: StoredClaim[]): StoredClaim | undefined {
-  return claims.reduce<StoredClaim | undefined>(
-    (newest, claim) => (!newest || saidAt(claim).getTime() >= saidAt(newest).getTime() ? claim : newest),
+/** What an origin said in the latest run among these: normally one claim, more if it listed the event more than once. */
+function latest(claims: StoredClaim[]): StoredClaim[] {
+  const newest = claims.reduce<StoredClaim | undefined>(
+    (best, claim) => (!best || saidAt(claim).getTime() >= saidAt(best).getTime() ? claim : best),
     undefined,
   );
+  if (!newest) return [];
+  return newest.scanRunId ? claims.filter((claim) => claim.scanRunId === newest.scanRunId) : [newest];
+}
+
+/** The different dates one origin gives in one read. An undated listing beside a dated one says nothing more. */
+function distinctEntries(records: ClaimRecord[]): ClaimRecord[] {
+  const dated = records.filter((record) => record.date.kind !== "TBD");
+  const distinct: ClaimRecord[] = [];
+  for (const record of dated.length > 0 ? dated : records.slice(0, 1)) {
+    if (!distinct.some((other) => isSameDate(other.date, record.date))) distinct.push(record);
+  }
+  // By date, so neither the stored numbering nor any choice depends on page order.
+  return distinct.sort((a, b) => dateGapFromEpoch(a.date) - dateGapFromEpoch(b.date) || a.date.kind.localeCompare(b.date.kind));
+}
+
+const EPOCH: CandidateDate = { kind: "EXACT", date: new Date(0) };
+
+function dateGapFromEpoch(date: CandidateDate): number {
+  return dateGapDays(date, EPOCH) ?? 0;
 }
 
 /**
- * One claim per origin. A source that lists the same event twice in one read is
- * weighed and stored as one claim: the one matching what it said last time, so
- * the answer doesn't depend on page order, otherwise the last one with a date.
+ * Which of several dates one origin gives is weighed: the one most other
+ * independent sources support, then the one already showing, then the one it has
+ * given for longest, then the earliest.
  */
-function oneObservationPerOrigin(observed: ObservedClaim[], previous: Map<Origin, StoredClaim>): ObservedClaim[] {
-  const byOrigin = new Map<Origin, ObservedClaim>();
-  for (const claim of observed) {
-    const existing = byOrigin.get(claim.origin);
-    const before = previous.get(claim.origin);
-    if (existing) {
-      const matchesBefore = before !== undefined && isSameDate(claimDateFromStored(before), existing.date);
-      if (existing.date.kind !== "TBD" && (matchesBefore || claim.date.kind === "TBD")) continue;
-    }
-    byOrigin.set(claim.origin, claim);
-  }
-  return [...byOrigin.values()];
+function weighedEntry(entries: ClaimRecord[], others: ClaimRecord[], showing: CandidateDate | null): ClaimRecord {
+  const support = (entry: ClaimRecord) =>
+    new Set(
+      others
+        .filter(
+          (other) =>
+            originsAreIndependent(entry.origin, other.origin, ORIGINS) &&
+            datesAgreeWithin(entry.date, other.date, GATE_THRESHOLDS.agreementDays),
+        )
+        .map((other) => other.origin),
+    ).size;
+  return [...entries].sort(
+    (a, b) =>
+      support(b) - support(a) ||
+      Number(isSameDate(b.date, showing)) - Number(isSameDate(a.date, showing)) ||
+      a.heldSince.getTime() - b.heldSince.getTime(),
+  )[0];
 }
 
 export type StandingClaims = {
+  /** What the gate weighs: one claim per origin. */
   claims: ClaimRecord[];
+  /** Everything read this run, to be stored. `entry` numbers the different dates one origin gave. */
+  observed: (ClaimRecord & { entry: number })[];
   /** Official origins that listed this product before and, when last read, no longer did. */
   removedFrom: Origin[];
 };
@@ -122,6 +164,8 @@ export function buildStandingClaims(params: {
   observed: ObservedClaim[];
   /** Keyed by origin. An origin missing here has never been read, so it can neither stand nor withdraw. */
   reads: Map<Origin, OriginReads>;
+  /** The date the event shows now, which settles which of a source's two dates is weighed. */
+  showing?: CandidateDate | null;
   now: Date;
 }): StandingClaims {
   const { history, reads, now } = params;
@@ -132,33 +176,34 @@ export function buildStandingClaims(params: {
     byOrigin.set(claim.origin, [...(byOrigin.get(claim.origin) ?? []), claim]);
   }
 
-  // The claim each origin made when it was last read. An origin with no read on
+  // What each origin said when it was last read. An origin with no read on
   // record predates that bookkeeping, so its latest claim is the best answer.
-  const previous = new Map<Origin, StoredClaim>();
+  const previous = new Map<Origin, StoredClaim[]>();
   for (const [origin, claims] of byOrigin) {
     const runIds = reads.get(origin)?.previousRunIds ?? [];
-    const claim = latest(runIds.length > 0 ? claims.filter((c) => runIds.includes(c.scanRunId ?? "")) : claims);
-    if (claim) previous.set(origin, claim);
+    previous.set(
+      origin,
+      latest(runIds.length > 0 ? claims.filter((c) => runIds.includes(c.scanRunId ?? "")) : claims),
+    );
   }
 
   const heldSince = (claim: StoredClaim): Date =>
     claim.heldSince ??
     heldSinceFromHistory((byOrigin.get(claim.origin as Origin) ?? []).filter((c) => saidAt(c) <= saidAt(claim)));
 
-  const records: ClaimRecord[] = [];
-  const standing = new Set<Origin>();
+  const entries = new Map<Origin, ClaimRecord[]>();
+  const add = (record: ClaimRecord) => entries.set(record.origin, [...(entries.get(record.origin) ?? []), record]);
 
-  for (const claim of oneObservationPerOrigin(params.observed, previous)) {
-    standing.add(claim.origin);
-    const before = previous.get(claim.origin);
-    records.push({
+  for (const claim of params.observed) {
+    const before = previous.get(claim.origin)?.find((earlier) => isSameDate(claimDateFromStored(earlier), claim.date));
+    add({
       origin: claim.origin,
       tier: claim.tier,
       date: claim.date,
-      // Unbroken only if it said the same thing when last read. A date that
+      // Unbroken only if it gave this date when last read. A date that
       // drifts by two days a night has not stopped moving, so this compares
       // exactly rather than within the gate's agreement window.
-      heldSince: before && isSameDate(claimDateFromStored(before), claim.date) ? heldSince(before) : now,
+      heldSince: before ? heldSince(before) : now,
       seenInCurrentRun: true,
       lastSeenAt: now,
       confidenceWeight: claim.confidenceWeight,
@@ -167,29 +212,35 @@ export function buildStandingClaims(params: {
   }
 
   for (const [origin, claims] of byOrigin) {
-    if (standing.has(origin)) continue;
+    if (entries.has(origin)) continue;
     const runIds = reads.get(origin)?.standingRunIds ?? [];
-    const claim = latest(claims.filter((c) => runIds.includes(c.scanRunId ?? "")));
-    if (!claim) continue;
-    standing.add(origin);
-    records.push({
-      origin,
-      tier: claim.tier,
-      date: claimDateFromStored(claim),
-      heldSince: heldSince(claim),
-      seenInCurrentRun: false,
-      lastSeenAt: saidAt(claim),
-      confidenceWeight: claim.confidenceWeight,
-      url: claim.url,
-    });
+    for (const claim of latest(claims.filter((c) => runIds.includes(c.scanRunId ?? "")))) {
+      add({
+        origin,
+        tier: claim.tier,
+        date: claimDateFromStored(claim),
+        heldSince: heldSince(claim),
+        seenInCurrentRun: false,
+        lastSeenAt: saidAt(claim),
+        confidenceWeight: claim.confidenceWeight,
+        url: claim.url,
+      });
+    }
   }
+
+  for (const [origin, records] of entries) entries.set(origin, distinctEntries(records));
+  const all = [...entries.values()].flat();
+  const records = [...entries.values()].map((own) => weighedEntry(own, all, params.showing ?? null));
 
   const officialStands = records.some((claim) => claim.tier === "OFFICIAL");
   const removedFrom = officialStands
     ? []
     : [...byOrigin]
-        .filter(([origin, claims]) => reads.has(origin) && !standing.has(origin) && latest(claims)?.tier === "OFFICIAL")
+        .filter(([origin, claims]) => reads.has(origin) && !entries.has(origin) && latest(claims)[0]?.tier === "OFFICIAL")
         .map(([origin]) => origin);
 
-  return { claims: records, removedFrom };
+  const observed = [...entries.values()].flatMap((own) =>
+    own.map((record, entry) => ({ ...record, entry })).filter((record) => record.seenInCurrentRun),
+  );
+  return { claims: records, observed, removedFrom };
 }

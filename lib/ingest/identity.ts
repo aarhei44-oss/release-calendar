@@ -389,6 +389,14 @@ function variantsMatchExactly(a: NameVariants, b: NameVariants): boolean {
 }
 
 /**
+ * What a name says in brackets, codes aside: the "(All Foil Edition)" that every
+ * name comparison here ignores, and that can be all that sets two products apart.
+ */
+function bracketed(name: string): string {
+  return (stripSetCodeTokens(name).match(/\([^)]*\)/g) ?? []).map((part) => part.toLowerCase().replace(/[^a-z0-9]+/g, "")).join(" ");
+}
+
+/**
  * Best fuzzy score between two names, comparing both raw and code-stripped
  * forms, and 0 when no pairing clears v1's threshold.
  *
@@ -431,6 +439,8 @@ export type ExistingProductSet = {
    * published, so buildCodeIndex below must never hand it out as a match.
    */
   codeIsSynthetic?: boolean;
+  /** Which origin the name came from (lib/ingest/naming.ts). Not used for matching. */
+  nameOrigin?: Origin | null;
   /**
    * Optional belt-and-braces game scope. Callers already narrow `sets` to one
    * install, so this is normally absent; when both sides state a game they must
@@ -458,7 +468,39 @@ export type IdentityContext = {
    * database).
    */
   ambiguousCodes?: ReadonlySet<string>;
+  /**
+   * Every id this run's sources list, by the listing's (origin, type, region),
+   * from collectListedIds. Two ids one source lists side by side are two
+   * products to it, whatever their names. Optional, as above.
+   */
+  listedIds?: ReadonlySet<string>;
 };
+
+/**
+ * Origins that give each product one id and keep it for good. Two different ids
+ * from one of them are two products. The others build ids from a name, a code or
+ * a page address, which change while the product stays the same.
+ */
+const PERMANENT_ID_ORIGINS: ReadonlySet<Origin> = new Set(["tcgplayer", "scryfall"]);
+
+export function hasPermanentIds(origin: Origin): boolean {
+  return PERMANENT_ID_ORIGINS.has(origin);
+}
+
+type Listing = Pick<Candidate, "origin" | "externalIds"> & Partial<Pick<Candidate, "type" | "region">>;
+
+function listingKey(listing: Listing, externalId: string): string {
+  return [listing.origin, listing.type, listing.region, externalId].join("\0");
+}
+
+export function collectListedIds(candidates: ReadonlyArray<Listing>): Set<string> {
+  return new Set(
+    candidates.flatMap((candidate) => {
+      const id = candidate.externalIds[candidate.origin];
+      return id ? [listingKey(candidate, id)] : [];
+    }),
+  );
+}
 
 function identityKey(origin: Origin, externalId: string): string {
   // NUL separator so an origin or id containing the separator character can't
@@ -498,7 +540,7 @@ export function buildCodeIndex(sets: ExistingProductSet[]): Map<string, string> 
 }
 
 export type IdentityCandidateInput = Pick<Candidate, "origin" | "externalIds" | "name"> &
-  Partial<Pick<Candidate, "code" | "game">>;
+  Partial<Pick<Candidate, "code" | "game" | "type" | "region">>;
 
 function sameGame(candidate: IdentityCandidateInput, set: ExistingProductSet): boolean {
   if (!candidate.game || !set.game) return true;
@@ -510,10 +552,10 @@ function sameGame(candidate: IdentityCandidateInput, set: ExistingProductSet): b
  *
  * Returns `matchedBy: "new"` with a null id when nothing matches -- callers
  * create the set. Deliberately never returns a "maybe": a marginal name
- * similarity is a non-match here, and the cost of that is one duplicate the
- * dedup pass can merge later, versus the cost of a false positive, which is
- * two real products fused into one event that no automated pass can safely
- * take apart again.
+ * similarity is a non-match here, and the cost of that is one duplicate, which
+ * lib/ingest/merge.ts merges if exact evidence turns up, versus the cost of a
+ * false positive, which is two real products fused into one event that no
+ * automated pass can safely take apart again.
  */
 export function resolveSetIdentity(candidate: IdentityCandidateInput, context: IdentityContext): IdentityResolution {
   const index = buildIdentityIndex(context.identities);
@@ -580,19 +622,46 @@ export function resolveSetIdentity(candidate: IdentityCandidateInput, context: I
     return { productSetId: null, matchedBy: "new" };
   }
 
+  // Whether the candidate's own source already knows this set as something else:
+  // it lists the set under another id right now, or never changes its ids.
+  const knownAsAnother = (set: ExistingProductSet): boolean =>
+    context.identities.some(
+      (identity) =>
+        identity.productSetId === set.id &&
+        identity.origin === candidate.origin &&
+        identity.externalId !== candidate.externalIds[candidate.origin] &&
+        (hasPermanentIds(identity.origin) ||
+          context.listedIds?.has(listingKey(candidate, identity.externalId)) === true),
+    );
+
   const comparable = scopedSets
     // ...and symmetrically: a stored set that was created under a placeholder
     // name (by an earlier run, or by the v1 crawler) must not absorb anything.
     .filter((set) => set.name && !isPlaceholderName(set.name))
-    .map((set) => ({ set, codes: setCodesFor(set), variants: nameVariants(set.name as string) }))
+    .map((set) => {
+      // An invented code is no evidence either way, so only a code printed in
+      // the set's own name can veto a match.
+      const codes = setCodesFor(set.codeIsSynthetic ? { name: set.name } : set);
+      return {
+        set,
+        codes,
+        // This set lacks the code the candidate has. A similar name is then not
+        // enough: "Nauctis: The Sunken Realm Commander" (NAC) scores 0.86
+        // against "Nauctis: The Sunken Realm", and is another product.
+        exactNameOnly: set.codeIsSynthetic === true && codes.length === 0 && candidateCodes.length > 0,
+        variants: nameVariants(set.name as string),
+      };
+    })
     // The code veto, applied before any string is compared: whatever the names
     // say, two products whose codes disagree are two products.
-    .filter((entry) => !setCodesDisagree(candidateCodes, entry.codes));
+    .filter((entry) => !setCodesDisagree(candidateCodes, entry.codes))
+    .filter((entry) => !entry.exactNameOnly || !knownAsAnother(entry.set));
 
   // Exact first, and separately: it is strictly stronger evidence than any
   // similarity score, so a perfect match can never lose a tiebreak to a
   // merely-good one.
   for (const entry of comparable) {
+    if (entry.exactNameOnly && bracketed(candidate.name) !== bracketed(entry.set.name as string)) continue;
     if (variantsMatchExactly(candidateVariants, entry.variants)) {
       return { productSetId: entry.set.id, matchedBy: "name", score: 1 };
     }
@@ -600,6 +669,7 @@ export function resolveSetIdentity(candidate: IdentityCandidateInput, context: I
 
   let best: { id: string; score: number } | null = null;
   for (const entry of comparable) {
+    if (entry.exactNameOnly) continue;
     const score = bestSimilarity(candidateVariants, entry.variants);
     if (score === 0) continue;
     // Strictly greater, so ties keep the first (oldest, since callers order by

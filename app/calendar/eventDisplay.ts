@@ -336,7 +336,7 @@ function claimDay(claim: GroupableClaim): Date {
 /**
  * Collapses a run-by-run claim history into one row per source.
  *
- * SourceClaim is keyed on (scanRunId, origin, releaseEventId) -- see
+ * SourceClaim is keyed on (scanRunId, origin, releaseEventId, entry) -- see
  * data/ingest/ingestRepo.ts's upsertIngestClaim -- so a nightly scan writes a
  * *new* row for the same source saying the same thing every single day. That
  * is exactly what makes replay convergent and confidence countable, so the
@@ -379,6 +379,13 @@ export function groupSourceClaims(claims: GroupableClaim[]): GroupedSourceClaim[
       // The newest row is what the source says *now* -- tier, disposition and
       // URL all come from it, so a source that changed its mind isn't shown
       // still holding a position it has since abandoned.
+      group.latest = claim;
+    } else if (
+      seenAt.getTime() === group.lastVerifiedAt.getTime() &&
+      claim.disposition === "SUPPORTS" &&
+      group.latest.disposition !== "SUPPORTS"
+    ) {
+      // A source that listed the event twice in one read, once with this date.
       group.latest = claim;
     }
     if (seenAt < group.firstSeenAt) group.firstSeenAt = seenAt;

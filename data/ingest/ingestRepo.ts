@@ -637,7 +637,7 @@ export async function upsertProviderEtag(params: {
  */
 export async function getIdentityContext(tcgProfileInstallId: string) {
   const sets = await prisma.productSet.findMany({
-    where: { tcgProfileInstallId, archivedAt: null },
+    where: { tcgProfileInstallId },
     // `code` is selected for identity.ts's code tier: a stored set code is the
     // strongest thing short of an external id, and reading it here is what lets
     // a TCGplayer "ME06: Delta Reign" find the Bulbapedia "Mega Evolution-Delta
@@ -653,6 +653,8 @@ export async function getIdentityContext(tcgProfileInstallId: string) {
     select: {
       id: true,
       name: true,
+      nameOrigin: true,
+      archivedAt: true,
       code: true,
       codeIsSynthetic: true,
       imageUrl: true,
@@ -670,15 +672,22 @@ export async function getIdentityContext(tcgProfileInstallId: string) {
     where: { productSet: { tcgProfileInstallId } },
     select: { origin: true, externalId: true, productSetId: true },
   });
-  return { sets: sets.map(({ meta, ...set }) => ({ ...set, kind: productKindFromMeta(meta) })), identities };
+  return {
+    sets: sets
+      .filter((set) => set.archivedAt === null)
+      .map(({ meta, ...set }) => ({ ...set, kind: productKindFromMeta(meta) })),
+    identities,
+    // Hidden sets are never matched, but their codes are still taken.
+    takenCodes: new Set(sets.map((set) => set.code)),
+  };
 }
 
 /**
  * Pins a candidate's upstream id to a ProductSet, so every later run resolves
  * it by id instead of re-guessing from its name. Idempotent, and deliberately
  * does *not* repoint an existing pin: an external id that already resolves
- * somewhere else is a genuine conflict (two products claiming one id) that a
- * human should see, not something to silently overwrite.
+ * somewhere else means two products claim one id. If they are really one
+ * product, lib/ingest/merge.ts merges them, which moves the pins.
  */
 export async function recordSetIdentity(
   params: { productSetId: string; origin: Origin; externalId: string },
@@ -705,6 +714,14 @@ export async function createProductSet(
 ) {
   const slug = await generateProductSetSlug(db, params.tcgProfileInstallId, params.name, params.code);
   return db.productSet.create({ data: { ...params, slug } });
+}
+
+/** Applies what lib/ingest/naming.ts chose. The slug stays: page addresses don't change with a name. */
+export async function updateProductSetNaming(
+  productSetId: string,
+  fields: { name?: string; nameOrigin?: Origin; code?: string; codeIsSynthetic?: false },
+) {
+  return prisma.productSet.update({ where: { id: productSetId }, data: fields });
 }
 
 /**
@@ -861,7 +878,7 @@ export async function findOrCreateReleaseEvent(
  * Writes one origin's claim for one run.
  *
  * This is the idempotency hinge of the whole replay design. The claim is keyed
- * on (scanRunId, origin, releaseEventId), so replaying a run rewrites its own
+ * on (scanRunId, origin, releaseEventId, entry), so replaying a run rewrites its own
  * previous claims in place instead of appending a second copy -- which matters
  * because confidence is computed by *counting* corroborating claims, so a run
  * replayed three times would otherwise look like three independent sources
@@ -879,6 +896,8 @@ export async function upsertIngestClaim(
     host?: string;
     date: CandidateDate;
     heldSince: Date;
+    /** Tells apart the different dates of a source that listed the event more than once. */
+    entry: number;
     now: Date;
   },
   db: Db = prisma,
@@ -896,10 +915,11 @@ export async function upsertIngestClaim(
 
   return db.sourceClaim.upsert({
     where: {
-      scanRunId_origin_releaseEventId: {
+      scanRunId_origin_releaseEventId_entry: {
         scanRunId: params.scanRunId,
         origin: params.origin,
         releaseEventId: params.releaseEventId,
+        entry: params.entry,
       },
     },
     update: {
@@ -915,6 +935,7 @@ export async function upsertIngestClaim(
       scanRunId: params.scanRunId,
       origin: params.origin,
       releaseEventId: params.releaseEventId,
+      entry: params.entry,
       tier: params.tier,
       disposition: params.disposition,
       confidenceWeight: params.confidenceWeight,
@@ -1238,7 +1259,7 @@ export async function deleteUnrestatedClaims(params: {
   scanRunId: string;
   origins: Origin[];
   tcgProfileInstallId: string;
-  /** Events each origin did restate, as `${origin}\0${releaseEventId}`. */
+  /** Claims each origin did restate, as `${origin}\0${releaseEventId}\0${entry}`. */
   restated: Set<string>;
 }): Promise<number> {
   const claims = await prisma.sourceClaim.findMany({
@@ -1247,9 +1268,9 @@ export async function deleteUnrestatedClaims(params: {
       origin: { in: params.origins },
       releaseEvent: { productSet: { tcgProfileInstallId: params.tcgProfileInstallId } },
     },
-    select: { id: true, origin: true, releaseEventId: true },
+    select: { id: true, origin: true, releaseEventId: true, entry: true },
   });
-  const stale = claims.filter((claim) => !params.restated.has(`${claim.origin}\0${claim.releaseEventId}`));
+  const stale = claims.filter((claim) => !params.restated.has(`${claim.origin}\0${claim.releaseEventId}\0${claim.entry}`));
   if (stale.length === 0) return 0;
   const { count } = await prisma.sourceClaim.deleteMany({ where: { id: { in: stale.map((claim) => claim.id) } } });
   return count;

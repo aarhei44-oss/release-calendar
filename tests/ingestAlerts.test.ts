@@ -27,7 +27,7 @@ function item(overrides: Partial<AlertItem> = {}): AlertItem {
 
 describe("buildAdminAlert", () => {
   it("is nothing when there is nothing to say", () => {
-    expect(buildAdminAlert({ items: [], cleanups: [], cancelled: [], freshness: QUIET })).toBeNull();
+    expect(buildAdminAlert({ items: [], cleanups: [], merges: [], cancelled: [], freshness: QUIET })).toBeNull();
   });
 
   it("puts every kind of news in one message, each under its own heading", () => {
@@ -46,16 +46,22 @@ describe("buildAdminAlert", () => {
           counts: { datedEvents: 21, undatedEvents: 3, userRows: 7, claims: 90, productSets: 20, idPins: 30, payloads: 40, runs: 5 },
         },
       ],
+      merges: [
+        { productSetName: "Twin Set", gameName: "Test Game", fromName: "Twin Set", fromCode: "SYN-1", evidence: "identical names" },
+        { productSetName: "New Name", gameName: "Test Game", fromName: "Old Name", fromCode: "OLD", evidence: "both have the code NN1" },
+      ],
       cancelled: ["Gone Set (Test Game)"],
       freshness: { alarmLines: ["wiki: no successful fetch for 50h"], recovered: ["shop"] },
     });
-    expect(alert?.subject).toBe("Release Watcher: 8 ingest updates");
+    expect(alert?.subject).toBe("Release Watcher: 10 ingest updates");
     for (const expected of [
       "Marked cancelled (1):\n- Gone Set (Test Game)",
       "New date conflicts (1):\n- Test Set (Test Game): a says",
       "Big date moves, waiting 3 days (1):\n- Test Set (Test Game, prerelease, JP): moved.",
       "Big date moves, settled (1):\n- Test Set (Test Game): Dropped: gone.",
       "Gone from the official page (possible cancellation) (1):",
+      "Duplicate products merged (2):\n- Twin Set (Test Game): identical names.\n" +
+        '- New Name (Test Game), was also "Old Name" [OLD]: both have the code NN1.',
       "Monthly cleanup (1):\n- Permanently deleted 21 releases from before 2026-05-01 and 3 undated ones no source lists, " +
         "with 7 comments, notes, follows, reactions and dismissals; 20 products, 40 stored pages and 5 old runs.",
       "Sources that can't be read (1):\n- wiki: no successful fetch for 50h",
@@ -68,7 +74,7 @@ describe("buildAdminAlert", () => {
   it("says a stopped cleanup deleted nothing, why, and that it will be tried again", () => {
     const cleanup = { cutoff: new Date("2026-05-01T00:00:00Z"), counts: null, note: "it would have deleted 1 upcoming: X" };
     const bodyFor = (status: "REFUSED" | "FAILED") =>
-      buildAdminAlert({ items: [], cleanups: [{ ...cleanup, status }], cancelled: [], freshness: QUIET })?.body;
+      buildAdminAlert({ items: [], cleanups: [{ ...cleanup, status }], merges: [], cancelled: [], freshness: QUIET })?.body;
     expect(bodyFor("REFUSED")).toContain(
       "- Releases before 2026-05-01: stopped, nothing was deleted, because it would have deleted 1 upcoming: X. The next run tries again.",
     );
@@ -77,7 +83,7 @@ describe("buildAdminAlert", () => {
 
   it("lists the first ten of a kind and counts the rest", () => {
     const items = Array.from({ length: 13 }, (_, index) => item({ id: String(index) }));
-    const body = buildAdminAlert({ items, cleanups: [], cancelled: [], freshness: QUIET })?.body ?? "";
+    const body = buildAdminAlert({ items, cleanups: [], merges: [], cancelled: [], freshness: QUIET })?.body ?? "";
     expect(body.match(/^- Test Set/gm)).toHaveLength(10);
     expect(body).toContain("- and 3 more");
   });

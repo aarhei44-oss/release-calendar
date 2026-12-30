@@ -1,6 +1,7 @@
 import * as cleanupRepo from "@/data/ingest/cleanupRepo";
 import type { CleanupCounts } from "@/data/ingest/cleanupRepo";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
+import * as mergeRepo from "@/data/ingest/mergeRepo";
 import { logEvent } from "@/lib/logger";
 import { dispatchAdminAlarm, type AdminAlarm } from "@/lib/notifications/dispatch";
 import { runProviderFreshnessAlarmPass, type FreshnessAlarmResult } from "./freshness";
@@ -22,10 +23,14 @@ export type AlertCleanup = Pick<
   "cutoff" | "status" | "counts" | "note"
 >;
 
+export type AlertMerge = Omit<Awaited<ReturnType<typeof mergeRepo.getUnannouncedMerges>>[number], "id">;
+
 export type AlertInput = {
   items: AlertItem[];
   /** Cleanups admins haven't heard about: normally none, and one on the first run of a month. */
   cleanups: AlertCleanup[];
+  /** Duplicate products merged since the last message. */
+  merges: AlertMerge[];
   /** Releases marked cancelled this run, by name. */
   cancelled: string[];
   freshness: Pick<FreshnessAlarmResult, "alarmLines" | "recovered">;
@@ -64,8 +69,13 @@ function describeCleanup({ cutoff, status, counts, note }: AlertCleanup): string
   );
 }
 
+function describeMerge({ productSetName, gameName, fromName, fromCode, evidence }: AlertMerge): string {
+  const from = fromName && fromName !== productSetName ? `, was also "${fromName}" [${fromCode}]` : "";
+  return `${productSetName} (${gameName})${from}: ${evidence}.`;
+}
+
 /** Pure: the message for one run, or null when there is nothing to say. */
-export function buildAdminAlert({ items, cleanups, cancelled, freshness }: AlertInput): AdminAlarm | null {
+export function buildAdminAlert({ items, cleanups, merges, cancelled, freshness }: AlertInput): AdminAlarm | null {
   const sections: { title: string; lines: string[] }[] = [{ title: "Marked cancelled", lines: cancelled }];
 
   for (const reason of ["REMOVED_FROM_OFFICIAL", "LARGE_SHIFT", "CONFLICT", null]) {
@@ -84,6 +94,7 @@ export function buildAdminAlert({ items, cleanups, cancelled, freshness }: Alert
         .map((item) => `${nameOf(item)}: ${item.resolvedNote ?? "ended"}`),
     });
   }
+  sections.push({ title: "Duplicate products merged", lines: merges.map(describeMerge) });
   sections.push({ title: "Monthly cleanup", lines: cleanups.map(describeCleanup) });
   sections.push({ title: "Sources that can't be read", lines: freshness.alarmLines });
   sections.push({ title: "Sources working again", lines: freshness.recovered });
@@ -118,8 +129,9 @@ export async function runAdminAlertPass(params: { now: Date; changes: RunDiffCha
   );
 
   const cleanups = await cleanupRepo.getUnannouncedCleanups();
+  const merges = await mergeRepo.getUnannouncedMerges();
 
-  const alert = buildAdminAlert({ items, cleanups, cancelled, freshness });
+  const alert = buildAdminAlert({ items, cleanups, merges, cancelled, freshness });
   if (alert) await dispatchAdminAlarm(alert);
   await ingestRepo.markReviewItemsAnnounced(
     items.map((item) => ({ id: item.id, ended: item.resolvedAt !== null })),
@@ -127,6 +139,10 @@ export async function runAdminAlertPass(params: { now: Date; changes: RunDiffCha
   );
   await cleanupRepo.markCleanupsAnnounced(
     cleanups.map((cleanup) => cleanup.id),
+    now,
+  );
+  await mergeRepo.markMergesAnnounced(
+    merges.map((merge) => merge.id),
     now,
   );
   logEvent({ action: "ingest.adminAlertPass", outcome: "success", announced: items.length, sent: alert !== null });

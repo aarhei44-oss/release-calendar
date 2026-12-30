@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, permanentRedirect } from "next/navigation";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/app/auth";
-import { getProductSetByGameAndSlug } from "@/data/calendar/calendarRepo";
+import { getMergedProductSlug, getProductSetByGameAndSlug } from "@/data/calendar/calendarRepo";
 import {
   formatEventDate,
   gateProductSetForViewer,
@@ -57,7 +57,11 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 export default async function ProductSetDetailPage({ params }: Props) {
   const { gameSlug, setSlug } = await params;
   const productSet = await loadProductSet(gameSlug, setSlug);
-  if (!productSet) notFound();
+  if (!productSet) {
+    const mergedSlug = await getMergedProductSlug(gameSlug, setSlug);
+    if (mergedSlug) permanentRedirect(`/calendar/${gameSlug}/${mergedSlug}`);
+    notFound();
+  }
 
   const session = await getServerSession(authOptions);
   const isPremium = session?.user?.isPremium ?? false;

@@ -84,7 +84,7 @@ const DEFAULT_CONFIDENCE_WEIGHT = 0.8;
 export type GateInput = {
   /** Injected rather than read from Date.now() so every rule is testable at an exact boundary. */
   now: Date;
-  /** Every *standing* claim about this event, at most one per origin (lib/ingest/claims.ts). */
+  /** Every *standing* claim about this event, one per origin (lib/ingest/claims.ts). */
   claims: ClaimRecord[];
   /** What the event currently shows, or null for an event created this run. */
   published: PublishedState | null;

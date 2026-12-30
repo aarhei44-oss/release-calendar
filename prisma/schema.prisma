@@ -183,6 +183,7 @@ model TcgProfileInstall {
   subscriptions   Subscription[]
   newsFeedSources NewsFeedSource[]
   providerReads   ProviderRead[]
+  productMerges   ProductMerge[]
 
   @@index([packageId])
 }
@@ -197,8 +198,13 @@ model ProductSet {
   // Excluded from identity resolution's code tier (lib/ingest/identity.ts's
   // buildCodeIndex) -- it satisfies the uniqueness constraint below, not a
   // claim about the product's real code, so it must never be treated as one.
+  // Replaced by the real code once a source gives one (lib/ingest/naming.ts).
   codeIsSynthetic     Boolean   @default(false)
+  // Follows the best source that names the product; `slug` never follows it.
   name                String?
+  // The origin `name` was taken from, so a lesser source can't replace it on a
+  // night the better one's page didn't change. Null until a run has judged it.
+  nameOrigin          String?
   // Powers /calendar/[gameSlug]/[setSlug]. Nullable rather than backfilled
   // to NOT NULL: a slug derived from `name` alone can collide within an
   // install in exactly the way `code` doesn't (e.g. Union Arena's
@@ -227,6 +233,7 @@ model ProductSet {
   install       TcgProfileInstall @relation(fields: [tcgProfileInstallId], references: [id], onDelete: Cascade)
   releaseEvents ReleaseEvent[]
   identities    SetIdentity[]
+  merges        ProductMerge[]
 
   @@unique([tcgProfileInstallId, code])
   // SQLite treats NULL as distinct in a unique index (same exemption
@@ -350,6 +357,9 @@ model SourceClaim {
   // for free, and a JP claim can no longer overwrite a GLOBAL one from the
   // same origin in the same run.
   scanRunId               String?
+  /// Tells apart the dates one origin gave for one event in one run, when it
+  /// listed the event more than once. 0 for the only or first one.
+  entry                   Int               @default(0)
   createdAt               DateTime          @default(now())
   updatedAt               DateTime          @updatedAt
 
@@ -358,7 +368,7 @@ model SourceClaim {
   // SQLite treats NULLs as distinct in a unique index, so every v1 crawler
   // claim (scanRunId + origin both NULL) is exempt from this constraint and
   // keeps its existing append-only behaviour.
-  @@unique([scanRunId, origin, releaseEventId])
+  @@unique([scanRunId, origin, releaseEventId, entry])
   @@index([releaseEventId, lastVerifiedAt])
   @@index([movedFromReleaseEventId])
 }
@@ -444,6 +454,31 @@ model SetIdentity {
   // one external id must never resolve to two different ProductSets or the
   // resolver stops being deterministic.
   @@unique([origin, externalId])
+  @@index([productSetId])
+}
+
+/// A product that turned out to be a duplicate and was merged into another
+/// (lib/ingest/merge.ts). The duplicate's row is gone; this keeps its page
+/// address redirecting, and is what admins are told about.
+model ProductMerge {
+  id                  String    @id @default(cuid())
+  tcgProfileInstallId String
+  /// The surviving product. If that one is later merged too, this follows it.
+  productSetId        String
+  /// The duplicate's page address, if it had one.
+  fromSlug            String?
+  fromName            String?
+  fromCode            String
+  /// What proved the two were one product, in plain words.
+  evidence            String
+  mergedAt            DateTime
+  /// When admins were told. Null means not yet.
+  notifiedAt          DateTime?
+
+  install    TcgProfileInstall @relation(fields: [tcgProfileInstallId], references: [id], onDelete: Cascade)
+  productSet ProductSet        @relation(fields: [productSetId], references: [id], onDelete: Cascade)
+
+  @@unique([tcgProfileInstallId, fromSlug])
   @@index([productSetId])
 }
 
