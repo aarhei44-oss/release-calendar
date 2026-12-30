@@ -4,9 +4,11 @@ import type { Region } from "@/app/generated/prisma/client";
 import { decodeValidators, encodeValidators, fetchConditional } from "../fetch";
 import { isPlaceholderName } from "../identity";
 import { decodePayloadBody } from "../normalize";
-import type { Candidate, Origin, RawPayloadRecord } from "../types";
+import type { Candidate, Origin, PartProblem, RawPayloadRecord } from "../types";
 import {
+  failedPartSchema,
   failedPayload,
+  fetchParts,
   isRecentEnough,
   notModifiedPayload,
   okPayload,
@@ -102,7 +104,7 @@ const parseResponseSchema = z.object({
 });
 
 /** What a wiki provider stores: page key -> rendered HTML, one payload per run. */
-const storedPayloadSchema = z.record(z.string(), z.string());
+const storedPayloadSchema = z.record(z.string(), z.union([z.string(), failedPartSchema]));
 
 /**
  * Fetches every page in a spec list and stores them as one payload.
@@ -112,6 +114,10 @@ const storedPayloadSchema = z.record(z.string(), z.string());
  * one Phase 1 stored. That still skips the parse and everything downstream on
  * an unchanged day, which is where the cost is -- these pages change a handful
  * of times a year.
+ *
+ * A page that fails costs only its own game: the others are stored and read. A
+ * provider whose pages all serve one game fails as a whole, because reading half
+ * of that game's products would make the other half look withdrawn.
  */
 export async function fetchWikiPages(
   providerKey: string,
@@ -119,9 +125,9 @@ export async function fetchWikiPages(
   ctx: FetchContext,
 ): Promise<RawPayloadRecord> {
   try {
-    const stored: Record<string, string> = {};
+    const games = new Set(specs.map((spec) => spec.game));
 
-    for (const spec of specs) {
+    const stored = await fetchParts(specs, (spec) => spec.key, async (spec) => {
       const result = await fetchConditional({
         url: parseApiUrl(spec),
         fetch: ctx.fetch,
@@ -129,8 +135,7 @@ export async function fetchWikiPages(
         validators: decodeValidators(ctx.etag),
       });
       // A 304 here would leave a hole in the assembled payload, and these
-      // endpoints do not send validators anyway; treat it as a fetch failure
-      // rather than storing a partial page set.
+      // endpoints do not send validators anyway; treat it as a fetch failure.
       if (result.kind === "not-modified") {
         throw new Error(`unexpected 304 for ${spec.title}`);
       }
@@ -138,8 +143,10 @@ export async function fetchWikiPages(
       if (!decoded.success) {
         throw new Error(`${spec.title}: unexpected action=parse response shape`);
       }
-      stored[spec.key] = decoded.data.parse.text;
-    }
+      return decoded.data.parse.text;
+    });
+    const failure = Object.values(stored).find((page) => typeof page !== "string");
+    if (failure && games.size === 1) throw new Error(failure.error);
 
     const payload = okPayload({
       scanRunId: ctx.scanRunId,
@@ -203,8 +210,9 @@ export function parseWikiPayload(args: {
   origin: Origin;
   specs: readonly WikiPageSpec[];
   payload: RawPayloadRecord;
+  report?: (problem: PartProblem) => void;
 }): Candidate[] {
-  const { providerKey, origin, specs, payload } = args;
+  const { providerKey, origin, specs, payload, report } = args;
 
   const decoded = storedPayloadSchema.safeParse(decodePayloadBody(payload));
   if (!decoded.success) {
@@ -212,15 +220,29 @@ export function parseWikiPayload(args: {
     throw parseErrorFor(providerKey, issue.path.map(String).join(".") || "body", issue.message, decoded.error);
   }
 
-  const candidates: Candidate[] = [];
+  const found: Candidate[] = [];
+  const unreadGames = new Set<string>();
 
   for (const spec of specs) {
     const html = decoded.data[spec.key];
     // A page missing from the payload is not fatal -- a replay of an older
     // payload, or a page added since it was captured, both look like this.
     if (html === undefined) continue;
-    candidates.push(...parseWikiPage({ providerKey, origin, spec, html, fetchedAt: payload.fetchedAt }));
+    const page =
+      typeof html === "string" ? parseWikiPage({ providerKey, origin, spec, html, fetchedAt: payload.fetchedAt }) : null;
+    // A page with no set rows at all has changed shape. Nothing is read for its
+    // game this time, so the game's earlier claims stand.
+    if (!page || page.rows === 0) {
+      unreadGames.add(spec.game);
+      report?.({
+        part: `page ${spec.key}`,
+        message: typeof html === "string" ? "no set tables matched the configured headers" : html.error,
+      });
+      continue;
+    }
+    found.push(...page.candidates);
   }
+  const candidates = found.filter((candidate) => !unreadGames.has(candidate.game));
 
   // A page whose tables all vanished is drift, and a silent zero here is
   // exactly the failure that makes a provider look healthy while contributing
@@ -239,7 +261,7 @@ function parseWikiPage(args: {
   spec: WikiPageSpec;
   html: string;
   fetchedAt: Date;
-}): Candidate[] {
+}): { candidates: Candidate[]; /** Named set rows of any age. */ rows: number } {
   const { origin, spec, html, fetchedAt } = args;
   const $ = cheerio.load(html);
 
@@ -254,6 +276,7 @@ function parseWikiPage(args: {
   $("br").replaceWith(" ");
 
   const candidates: Candidate[] = [];
+  let rows = 0;
 
   $("table").each((_, table) => {
     const grid = buildGrid($, $(table));
@@ -301,6 +324,7 @@ function parseWikiPage(args: {
       // so a candidate built from one says only "a set exists" without saying
       // which, when, or what it is called.
       if (isPlaceholderName(name)) continue;
+      rows += 1;
 
       const code = codeIndex === null ? null : cleanCode(cellText(codeIndex));
       const externalId = `${spec.key}:${code ?? name}`;
@@ -337,7 +361,7 @@ function parseWikiPage(args: {
     }
   });
 
-  return candidates;
+  return { candidates, rows };
 }
 
 type GridRow = {

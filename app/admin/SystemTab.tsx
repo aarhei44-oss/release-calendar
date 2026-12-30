@@ -13,6 +13,7 @@ import {
   type listProviderHealth,
   type getLastScheduledRun,
   type listNewsSourceHealth,
+  type listCoverageGaps,
 } from "./actions";
 
 type InstallOption = { id: string; label: string };
@@ -20,6 +21,7 @@ type IngestRuns = Awaited<ReturnType<typeof listIngestRunHealth>>;
 type ProviderHealth = Awaited<ReturnType<typeof listProviderHealth>>;
 type LastScheduledRun = Awaited<ReturnType<typeof getLastScheduledRun>>;
 type NewsSourceHealth = Awaited<ReturnType<typeof listNewsSourceHealth>>;
+type CoverageGaps = Awaited<ReturnType<typeof listCoverageGaps>>;
 
 const STATUS_STYLES: Record<string, string> = {
   RUNNING: "bg-blue-100 text-blue-700",
@@ -95,6 +97,7 @@ export function SystemTab({
   lastScheduledRun,
   scheduledRunStaleHours,
   newsSourceHealth,
+  coverageGaps,
 }: {
   installs: InstallOption[];
   ingestRuns: IngestRuns;
@@ -103,6 +106,7 @@ export function SystemTab({
   lastScheduledRun: LastScheduledRun;
   scheduledRunStaleHours: number;
   newsSourceHealth: NewsSourceHealth;
+  coverageGaps: CoverageGaps;
 }) {
   const router = useRouter();
   const [selectedInstall, setSelectedInstall] = useState(installs[0]?.id ?? "");
@@ -293,6 +297,26 @@ export function SystemTab({
           </ul>
         </div>
       )}
+
+      {/* ---- Suspected gaps ---------------------------------------------- */}
+      <div>
+        <h3 className="mb-1 text-sm font-medium text-gray-700">Suspected gaps ({coverageGaps.length})</h3>
+        <p className="mb-2 text-xs text-gray-500">
+          What the calendar may be missing, as of the last run. Admins are told once when each one starts and once when it
+          ends. TCGplayer also lists items publishers don&apos;t, so not every one is a mistake.
+        </p>
+        {coverageGaps.length === 0 ? (
+          <p className="text-sm text-gray-500">None.</p>
+        ) : (
+          <ul className="list-inside list-disc text-sm">
+            {coverageGaps.map((gap) => (
+              <li key={gap.id} className="break-words">
+                {gap.summary} <span className="text-xs text-gray-500">since {formatWhen(gap.openedAt)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
 
       {/* ---- Provider freshness ------------------------------------------ */}
       <div>

@@ -189,6 +189,27 @@ describe("playriftbound provider: a product listed under a set does not become t
     expect(legacy?.date).toEqual({ kind: "EXACT", date: new Date("2027-01-29T00:00:00Z") });
   });
 
+  it("reads Proving Grounds as a product of its own, with its own code and date", () => {
+    const grounds = parse(withProvingGrounds()).filter((c) => c.code === "PG2");
+    expect(grounds).toEqual([
+      expect.objectContaining({
+        name: "Proving Grounds, 2nd Edition",
+        type: "SHELF",
+        date: { kind: "EXACT", date: new Date("2027-02-19T00:00:00Z") },
+        externalIds: { "riot-official": "products-and-sets-into-2027:proving-grounds-2nd-edition" },
+      }),
+    ]);
+  });
+
+  it("yields nothing for an h3 that states no code, which is commentary", () => {
+    const article = FIXTURE.articles["products-and-sets-into-2027"];
+    const marker = "<h2>Set 7: The Reckoning</h2>";
+    const commented = article.replace(marker, `<h3>Vault Bundle</h3><ul><li>Release: March 1, 2027</li></ul>${marker}`);
+    const candidates = parse({ ...FIXTURE, articles: { "products-and-sets-into-2027": commented } });
+    expect(byName(candidates, "Vault Bundle")).toBeUndefined();
+    expect(candidates).toHaveLength(parse().length);
+  });
+
   it("keeps Legacy's own code, not PG2", () => {
     const legacy = parse(withProvingGrounds()).filter((c) => c.name === "Legacy");
     expect(legacy.length).toBeGreaterThan(0);

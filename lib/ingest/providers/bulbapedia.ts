@@ -1,4 +1,3 @@
-import type { Candidate, RawPayloadRecord } from "../types";
 import { fetchWikiPages, parseWikiPayload, type WikiPageSpec } from "./mediawiki";
 import type { FetchContext, Provider } from "./types";
 
@@ -87,10 +86,10 @@ export const bulbapediaProvider: Provider = {
   origin: "bulbapedia",
   tier: "COMMUNITY",
   games: ["pokemon-tcg"],
-  parserVersion: 1,
+  parserVersion: 2,
   fetch: (ctx: FetchContext) => fetchWikiPages(PROVIDER_KEY, BULBAPEDIA_PAGES, ctx),
-  parse: (payload: RawPayloadRecord): Candidate[] =>
-    parseWikiPayload({ providerKey: PROVIDER_KEY, origin: "bulbapedia", specs: BULBAPEDIA_PAGES, payload }),
+  parse: (payload, report) =>
+    parseWikiPayload({ providerKey: PROVIDER_KEY, origin: "bulbapedia", specs: BULBAPEDIA_PAGES, payload, report }),
 };
 
 /**

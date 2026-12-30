@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { ParseError } from "@/lib/ingest/normalize";
 import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { TCGCSV_CATEGORIES, tcgcsvProvider } from "@/lib/ingest/providers/tcgcsv";
-import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
+import type { PartProblem } from "@/lib/ingest/types";
+import { loadFixture, parseFixture, payloadFor } from "./fixtures/ingest/helpers";
 
 /**
  * tcgcsv.groups.json is a recording of the ten live
@@ -198,6 +199,64 @@ describe("tcgcsv provider: crawl-timestamp publishedOn", () => {
     };
     const [candidate] = parse(value);
     expect(candidate.date).toEqual({ kind: "EXACT", date: new Date("2026-11-06T00:00:00.000Z") });
+  });
+});
+
+describe("tcgcsv provider: one bad part doesn't cost the rest", () => {
+  const good = { groupId: 1, name: "Good Set", abbreviation: "GS", publishedOn: "2026-11-06T00:00:00" };
+  const readWithProblems = (value: unknown) => {
+    const problems: PartProblem[] = [];
+    const candidates = tcgcsvProvider.parse(payloadFor(tcgcsvProvider.key, value, FETCHED_AT), (problem) => problems.push(problem));
+    return { names: candidates.map((candidate) => candidate.name), problems };
+  };
+
+  it("reads the good rows of a category and reports the bad ones with their ids", () => {
+    const bad = [
+      { groupId: 7, name: "No Date", publishedOn: "soon" },
+      { groupId: 8, name: 42, publishedOn: null },
+    ];
+    expect(readWithProblems({ "3": { results: [good, ...bad] } })).toEqual({
+      names: ["Good Set"],
+      problems: [
+        {
+          part: "rows of category 3 (pokemon-tcg)",
+          message: expect.stringMatching(/^2 of 3 rows can't be read, the first at 3\.results\.7\.publishedOn: unparseable date "soon"/),
+          externalIds: ["7", "8"],
+        },
+      ],
+    });
+  });
+
+  it("reads the other games when a category has changed shape or couldn't be fetched", () => {
+    const { names, problems } = readWithProblems({ "3": { results: "nope" }, "86": { error: "HTTP 500" }, "89": { results: [good] } });
+    expect(names).toEqual(["Good Set"]);
+    expect(problems.map(({ part }) => part)).toEqual(["category 3 (pokemon-tcg)", "category 86 (gundam-card-game)"]);
+    expect(problems[1].message).toBe("HTTP 500");
+  });
+
+  /** Fetches with the given categories answering HTTP 404. */
+  const fetchFailing = (failing: number[]) =>
+    tcgcsvProvider.fetch({
+      scanRunId: "test-run",
+      now: FETCHED_AT,
+      fetch: (async (url: string) =>
+        failing.some((id) => url.includes(`/${id}/`))
+          ? new Response("gone", { status: 404 })
+          : new Response(JSON.stringify({ results: [good] }), { status: 200 })) as unknown as typeof globalThis.fetch,
+    });
+
+  it("stores what it could fetch when up to two categories fail", async () => {
+    const payload = await fetchFailing([3, 86]);
+    expect(payload.status).toBe("OK");
+    const problems: PartProblem[] = [];
+    const games = new Set(tcgcsvProvider.parse(payload, (problem) => problems.push(problem)).map((candidate) => candidate.game));
+    expect(games.size).toBe(TCGCSV_CATEGORIES.length - 2);
+    expect(games).not.toContain("gundam-card-game");
+    expect(problems.map(({ part }) => part).sort()).toEqual(["category 3 (pokemon-tcg)", "category 86 (gundam-card-game)"]);
+  });
+
+  it("fails as a whole when more do, since the site is then down", async () => {
+    expect((await fetchFailing([1, 3, 86])).status).toBe("FAILED");
   });
 });
 

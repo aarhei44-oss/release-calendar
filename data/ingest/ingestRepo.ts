@@ -14,6 +14,7 @@ import type {
   SourceTier,
 } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
+import type { ProductCounts } from "@/lib/ingest/coverage";
 import { generateProductSetSlug } from "@/lib/ingest/productSetSlug";
 import {
   fromEventDateColumns,
@@ -352,15 +353,16 @@ export async function getProviderRuns(scanRunId: string) {
  * Backfills the real candidate count onto a ProviderRun row that
  * recordProviderRun already wrote at fetch time (necessarily with 0 --
  * parsing hasn't happened yet at that point). Called once per provider after
- * Normalize, from lib/ingest/normalize.ts's candidatesByProvider.
+ * Normalize, from lib/ingest/normalize.ts's candidatesByProvider. The products
+ * per game go with it, for lib/ingest/coverage.ts to compare later runs against.
  */
 export async function updateProviderRunCandidateCount(
-  params: { scanRunId: string; providerKey: string; candidates: number },
+  params: { scanRunId: string; providerKey: string; candidates: number; productCounts?: ProductCounts },
   db: Db = prisma,
 ) {
   return db.providerRun.update({
     where: { scanRunId_providerKey: { scanRunId: params.scanRunId, providerKey: params.providerKey } },
-    data: { candidates: params.candidates },
+    data: { candidates: params.candidates, productCounts: params.productCounts },
   });
 }
 

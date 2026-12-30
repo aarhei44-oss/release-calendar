@@ -1,5 +1,5 @@
 import type { SourceTier } from "@/app/generated/prisma/client";
-import type { Candidate, Origin, RawPayloadRecord } from "../types";
+import type { Candidate, Origin, PartProblem, RawPayloadRecord } from "../types";
 
 /**
  * Context handed to a provider's fetch. Everything a provider needs to make a
@@ -49,6 +49,16 @@ export interface Provider {
    * once. Defaults to 1.
    */
   parserVersion?: number;
+  /**
+   * The source lists everything its publisher has on the way, so an upcoming
+   * product that only TCGplayer lists suggests a gap (lib/ingest/coverage.ts).
+   * Leave unset for a source that is known to cover only some products.
+   */
+  listsFullRange?: boolean;
   fetch(ctx: FetchContext): Promise<RawPayloadRecord>;
-  parse(payload: RawPayloadRecord): Candidate[];
+  /**
+   * Throws when the payload as a whole can't be read. When only part of it
+   * can't, it returns the rest and calls `report` for each such part.
+   */
+  parse(payload: RawPayloadRecord, report?: (problem: PartProblem) => void): Candidate[];
 }

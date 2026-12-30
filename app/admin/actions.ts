@@ -180,6 +180,14 @@ export async function listProviderHealth() {
   });
 }
 
+/** What the pipeline suspects the calendar is missing right now. */
+export async function listCoverageGaps() {
+  return withActionLogging("admin.listCoverageGaps", async () => {
+    await requireAdmin();
+    return adminRepo.listCoverageGaps();
+  });
+}
+
 export async function getLastScheduledRun() {
   return withActionLogging("admin.getLastScheduledRun", async () => {
     await requireAdmin();

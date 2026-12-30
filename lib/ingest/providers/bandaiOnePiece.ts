@@ -90,7 +90,6 @@ const TITLE_CODE = /\[([^\]]{1,16})\]\s*$/;
 function parseOnePiece(payload: RawPayloadRecord): Candidate[] {
   const pages = decodePublisherPayload(PROVIDER_KEY, payload);
   const candidates: Candidate[] = [];
-  const totals: PageYield = { rows: 0, dated: 0 };
 
   for (const spec of ONE_PIECE_PAGES) {
     const html = pages[spec.key];
@@ -98,6 +97,7 @@ function parseOnePiece(payload: RawPayloadRecord): Candidate[] {
     // captured when the list was shorter looks exactly like this.
     if (html === undefined) continue;
 
+    const totals: PageYield = { rows: 0, dated: 0 };
     const $ = cheerio.load(html);
 
     $(".linkListColBox").each((_, element) => {
@@ -157,9 +157,11 @@ function parseOnePiece(payload: RawPayloadRecord): Candidate[] {
         url: href ? new URL(href, spec.url).toString() : spec.url,
       });
     });
+    // Page by page: products on a page that stopped parsing must not look
+    // withdrawn because the other pages still work.
+    assertPageYield(PROVIDER_KEY, totals);
   }
 
-  assertPageYield(PROVIDER_KEY, totals);
   return candidates;
 }
 
@@ -168,7 +170,8 @@ export const bandaiOnePieceProvider: Provider = {
   origin: "bandai-official",
   tier: "OFFICIAL",
   games: [GAME],
-  parserVersion: 1,
+  parserVersion: 2,
+  listsFullRange: true,
   fetch: (ctx: FetchContext) => fetchPublisherPages(PROVIDER_KEY, ONE_PIECE_PAGES, ctx),
   parse: parseOnePiece,
 };

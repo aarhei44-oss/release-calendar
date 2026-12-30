@@ -23,7 +23,7 @@ export type CleanupTargets = {
   rememberEventIds: string[];
   productSetIds: string[];
   payloadIds: string[];
-  /** Runs created, provider runs started and diffs written before this go... */
+  /** Runs created, provider runs started, diffs written and coverage gaps closed before this go... */
   historyBefore: Date;
   /** ...except for these runs. */
   keepRunIds: string[];
@@ -200,6 +200,7 @@ export async function deleteCleanupTargets(cleanupId: string, targets: CleanupTa
       await tx.providerRun.deleteMany({ where: { startedAt: { lt: historyBefore }, scanRunId: { notIn: keepRunIds } } });
       await tx.runDiff.deleteMany({ where: { createdAt: { lt: historyBefore }, scanRunId: { notIn: keepRunIds } } });
       await tx.scanRun.deleteMany({ where: { createdAt: { lt: historyBefore }, id: { notIn: keepRunIds } } });
+      await tx.coverageGap.deleteMany({ where: { closedAt: { lt: historyBefore } } });
       await tx.cleanupRun.update({
         where: { id: cleanupId },
         data: { status: "SUCCEEDED", note: null, finishedAt, notifiedAt: null },

@@ -183,6 +183,23 @@ describe("bulbapedia provider: malformed payloads", () => {
     );
   });
 
+  it("reads neither list when one of them has changed shape, since half of Pokémon would then look withdrawn", () => {
+    const pages = { ...(FIXTURE as Record<string, string>), "bp-jp-expansions": "<table><tr><th>Widget</th></tr></table>" };
+    expect(() => parse(pages)).toThrow(/no set tables matched/);
+  });
+
+  it("fails as a whole when one of its pages can't be fetched", async () => {
+    let requests = 0;
+    const fetch = (async () => {
+      requests += 1;
+      return requests === 1
+        ? new Response(JSON.stringify({ parse: { title: "x", text: "<table></table>" } }), { status: 200 })
+        : new Response("gone", { status: 404 });
+    }) as unknown as typeof globalThis.fetch;
+    const payload = await bulbapediaProvider.fetch({ scanRunId: "test-run", fetch, now: FETCHED_AT });
+    expect(payload).toMatchObject({ status: "FAILED", error: expect.stringContaining("404") });
+  });
+
   it("names the provider on failure", () => {
     try {
       parse({ "bp-en-expansions": "<p>no tables at all</p>" });

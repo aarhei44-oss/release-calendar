@@ -137,6 +137,7 @@ export const bandaiDigimonProvider: Provider = {
   tier: "OFFICIAL",
   games: [GAME],
   parserVersion: 1,
+  listsFullRange: true,
   fetch: (ctx: FetchContext) => fetchPublisherPages(PROVIDER_KEY, DIGIMON_PAGES, ctx),
   parse: parseDigimon,
 };

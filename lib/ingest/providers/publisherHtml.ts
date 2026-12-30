@@ -34,6 +34,8 @@ export type PublisherPageSpec = {
 /** What a publisher provider stores: page key -> raw HTML, one payload per run. */
 const storedPayloadSchema = z.record(z.string(), z.string());
 
+const MAX_LIST_ATTEMPTS = 3;
+
 /**
  * Fetches every page in a spec list and stores them as one payload.
  *
@@ -44,16 +46,27 @@ const storedPayloadSchema = z.record(z.string(), z.string());
  * instead, which still skips Normalize and everything downstream on an
  * unchanged day -- which is most days, for pages that change when a product is
  * announced.
+ *
+ * A list spread over pages takes two options. `discover` names further pages
+ * found in one just fetched. `assemble` turns the fetched pages into what is
+ * stored, or returns null when they don't add up to one list, in which case they
+ * are fetched again.
  */
 export async function fetchPublisherPages(
   providerKey: string,
   specs: readonly PublisherPageSpec[],
   ctx: FetchContext,
+  list: {
+    discover?: (html: string) => PublisherPageSpec[];
+    assemble?: (pages: Record<string, string>) => Record<string, string> | null;
+  } = {},
 ): Promise<RawPayloadRecord> {
-  try {
-    const stored: Record<string, string> = {};
+  const { discover, assemble = (pages) => pages } = list;
 
-    for (const spec of specs) {
+  const fetchAll = async () => {
+    const pages: Record<string, string> = {};
+    const queue = [...specs];
+    for (const spec of queue) {
       const result = await fetchConditional({
         url: spec.url,
         fetch: ctx.fetch,
@@ -64,8 +77,16 @@ export async function fetchPublisherPages(
       if (result.kind === "not-modified") {
         throw new Error(`unexpected 304 for ${spec.url}`);
       }
-      stored[spec.key] = result.body;
+      pages[spec.key] = result.body;
+      queue.push(...(discover?.(result.body) ?? []).filter((found) => !queue.some(({ key }) => key === found.key)));
     }
+    return pages;
+  };
+
+  try {
+    let stored: Record<string, string> | null = null;
+    for (let attempt = 0; attempt < MAX_LIST_ATTEMPTS && !stored; attempt++) stored = assemble(await fetchAll());
+    if (!stored) throw new Error(`the list's pages didn't add up in ${MAX_LIST_ATTEMPTS} attempts`);
 
     const payload = okPayload({
       scanRunId: ctx.scanRunId,
@@ -127,7 +148,7 @@ export type PageYield = { rows: number; dated: number };
  */
 export function assertPageYield(providerKey: string, totals: PageYield): void {
   if (totals.rows === 0) {
-    throw parseErrorFor(providerKey, "rows", "no product rows matched the configured selectors on any page");
+    throw parseErrorFor(providerKey, "rows", "no product rows matched the configured selectors");
   }
   if (totals.dated === 0) {
     throw parseErrorFor(providerKey, "dates", `matched ${totals.rows} product rows but none carried a release date`);

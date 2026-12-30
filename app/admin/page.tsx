@@ -6,13 +6,14 @@ import {
   getLastScheduledRun,
   listDecisionLog,
   listNewsSourceHealth,
+  listCoverageGaps,
   getTrafficReport,
 } from "./actions";
 import { PROVIDER_STALE_HOURS, SCHEDULED_RUN_STALE_HOURS } from "@/data/admin/adminRepo";
 import { AdminTabs } from "./AdminTabs";
 
 export default async function AdminPage() {
-  const [packages, users, ingestRuns, providerHealth, lastScheduledRun, decisionLog, newsSourceHealth, traffic] =
+  const [packages, users, ingestRuns, providerHealth, lastScheduledRun, decisionLog, newsSourceHealth, coverageGaps, traffic] =
     await Promise.all([
       listPackagesWithInstalls(),
       listUsers(),
@@ -25,6 +26,7 @@ export default async function AdminPage() {
       getLastScheduledRun(),
       listDecisionLog(),
       listNewsSourceHealth(),
+      listCoverageGaps(),
       getTrafficReport(30),
     ]);
 
@@ -39,6 +41,7 @@ export default async function AdminPage() {
       scheduledRunStaleHours={SCHEDULED_RUN_STALE_HOURS}
       decisionLog={decisionLog}
       newsSourceHealth={newsSourceHealth}
+      coverageGaps={coverageGaps}
       traffic={traffic}
     />
   );

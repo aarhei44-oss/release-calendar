@@ -1,5 +1,6 @@
 import * as cleanupRepo from "@/data/ingest/cleanupRepo";
 import type { CleanupCounts } from "@/data/ingest/cleanupRepo";
+import * as coverageRepo from "@/data/ingest/coverageRepo";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import * as mergeRepo from "@/data/ingest/mergeRepo";
 import { logEvent } from "@/lib/logger";
@@ -25,8 +26,12 @@ export type AlertCleanup = Pick<
 
 export type AlertMerge = Omit<Awaited<ReturnType<typeof mergeRepo.getUnannouncedMerges>>[number], "id">;
 
+export type AlertGap = Omit<Awaited<ReturnType<typeof coverageRepo.getUnannouncedGaps>>[number], "id">;
+
 export type AlertInput = {
   items: AlertItem[];
+  /** What the calendar may be missing (lib/ingest/coverage.ts). */
+  gaps: AlertGap[];
   /** Cleanups admins haven't heard about: normally none, and one on the first run of a month. */
   cleanups: AlertCleanup[];
   /** Duplicate products merged since the last message. */
@@ -48,6 +53,16 @@ const TITLES: Record<string, { started: string; ended: string }> = {
   },
 };
 const OTHER_TITLE = { started: "Other issues", ended: "Other issues, closed" };
+
+const GAP_TITLES: Record<AlertGap["check"], { started: string; ended: string }> = {
+  PARTIAL_FAILURE: { started: "Sources that can only partly be read", ended: "Partly read sources, over" },
+  SUDDEN_DROP: { started: "Sources that suddenly list far fewer products", ended: "Sudden drops, over" },
+  EMPTY_GAME: { started: "Games with nothing upcoming", ended: "Games with nothing upcoming, over" },
+  MISSING_FROM_OFFICIAL: {
+    started: "On TCGplayer for a week, but not on the official page",
+    ended: "Missing from the official page, over",
+  },
+};
 
 function nameOf(item: AlertItem): string {
   const type = item.eventType === "SHELF" ? "" : `, ${item.eventType.toLowerCase()}`;
@@ -75,7 +90,7 @@ function describeMerge({ productSetName, gameName, fromName, fromCode, evidence 
 }
 
 /** Pure: the message for one run, or null when there is nothing to say. */
-export function buildAdminAlert({ items, cleanups, merges, cancelled, freshness }: AlertInput): AdminAlarm | null {
+export function buildAdminAlert({ items, gaps, cleanups, merges, cancelled, freshness }: AlertInput): AdminAlarm | null {
   const sections: { title: string; lines: string[] }[] = [{ title: "Marked cancelled", lines: cancelled }];
 
   for (const reason of ["REMOVED_FROM_OFFICIAL", "LARGE_SHIFT", "CONFLICT", null]) {
@@ -98,6 +113,14 @@ export function buildAdminAlert({ items, cleanups, merges, cancelled, freshness 
   sections.push({ title: "Monthly cleanup", lines: cleanups.map(describeCleanup) });
   sections.push({ title: "Sources that can't be read", lines: freshness.alarmLines });
   sections.push({ title: "Sources working again", lines: freshness.recovered });
+  for (const [check, titles] of Object.entries(GAP_TITLES)) {
+    const ofCheck = gaps.filter((gap) => gap.check === check);
+    sections.push({ title: titles.started, lines: ofCheck.filter((gap) => !gap.closedAt).map((gap) => gap.summary) });
+    sections.push({
+      title: titles.ended,
+      lines: ofCheck.filter((gap) => gap.closedAt).map((gap) => gap.closedNote ?? gap.summary),
+    });
+  }
 
   const filled = sections.filter((section) => section.lines.length > 0);
   if (filled.length === 0) return null;
@@ -112,7 +135,7 @@ export function buildAdminAlert({ items, cleanups, merges, cancelled, freshness 
         ...(lines.length > MAX_LINES_PER_SECTION ? [`- and ${lines.length - MAX_LINES_PER_SECTION} more`] : []),
         "",
       ]),
-      "Nothing needs a decision. Details are in the admin Decisions tab.",
+      "Nothing needs a decision. Details are in the admin Decisions and System tabs.",
     ].join("\n"),
   };
 }
@@ -131,7 +154,9 @@ export async function runAdminAlertPass(params: { now: Date; changes: RunDiffCha
   const cleanups = await cleanupRepo.getUnannouncedCleanups();
   const merges = await mergeRepo.getUnannouncedMerges();
 
-  const alert = buildAdminAlert({ items, cleanups, merges, cancelled, freshness });
+  const gaps = await coverageRepo.getUnannouncedGaps();
+
+  const alert = buildAdminAlert({ items, gaps, cleanups, merges, cancelled, freshness });
   if (alert) await dispatchAdminAlarm(alert);
   await ingestRepo.markReviewItemsAnnounced(
     items.map((item) => ({ id: item.id, ended: item.resolvedAt !== null })),
@@ -145,6 +170,7 @@ export async function runAdminAlertPass(params: { now: Date; changes: RunDiffCha
     merges.map((merge) => merge.id),
     now,
   );
+  await coverageRepo.markGapsAnnounced(gaps, now);
   logEvent({ action: "ingest.adminAlertPass", outcome: "success", announced: items.length, sent: alert !== null });
   return alert;
 }

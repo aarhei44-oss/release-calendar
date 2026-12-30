@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { ParseError } from "@/lib/ingest/normalize";
+import { ParseError, decodePayloadBody } from "@/lib/ingest/normalize";
 import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { WIKIPEDIA_PAGES, wikipediaProvider } from "@/lib/ingest/providers/wikipedia";
-import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
+import type { PartProblem } from "@/lib/ingest/types";
+import { loadFixture, parseFixture, payloadFor } from "./fixtures/ingest/helpers";
 
 /**
  * wikipedia.pages.json is a recording of four `action=parse&prop=text`
@@ -183,6 +184,39 @@ describe("wikipedia provider: the intake cutoff", () => {
     // merge they used to produce is asserted gone in
     // ingestIdentityFixtures.test.ts.
     expect(parse().map((candidate) => candidate.name)).not.toContain("Unnamed Universes Beyond Set");
+  });
+});
+
+describe("wikipedia provider: one bad page doesn't cost the other games", () => {
+  const recorded = FIXTURE as Record<string, string>;
+
+  it("reads the rest when a page's tables have changed shape or it couldn't be fetched, and reports it", () => {
+    const problems: PartProblem[] = [];
+    const value = { ...recorded, "wp-riftbound": { error: "HTTP 503" }, "wp-flesh-and-blood": "<table><tr><th>Widget</th></tr></table>" };
+    const candidates = wikipediaProvider.parse(payloadFor(wikipediaProvider.key, value, FETCHED_AT), (problem) => problems.push(problem));
+    const games = new Set(candidates.map((candidate) => candidate.game));
+    expect(games).toContain("magic-the-gathering");
+    expect(games).not.toContain("riftbound");
+    expect(games).not.toContain("flesh-and-blood");
+    expect(problems).toHaveLength(2);
+    expect(problems).toEqual(
+      expect.arrayContaining([
+        { part: "page wp-riftbound", message: "HTTP 503" },
+        { part: "page wp-flesh-and-blood", message: "no set tables matched the configured headers" },
+      ]),
+    );
+  });
+
+  it("stores the other pages when one can't be fetched", async () => {
+    const fetch = (async (url: string) =>
+      decodeURIComponent(url).includes("Riftbound")
+        ? new Response("gone", { status: 404 })
+        : new Response(JSON.stringify({ parse: { title: "x", text: "<table></table>" } }), { status: 200 })) as unknown as typeof globalThis.fetch;
+    const payload = await wikipediaProvider.fetch({ scanRunId: "test-run", fetch, now: FETCHED_AT });
+    expect(payload.status).toBe("OK");
+    const stored = decodePayloadBody(payload) as Record<string, unknown>;
+    expect(Object.keys(stored).sort()).toEqual(WIKIPEDIA_PAGES.map((page) => page.key).sort());
+    expect(stored["wp-riftbound"]).toEqual({ error: expect.any(String) });
   });
 });
 

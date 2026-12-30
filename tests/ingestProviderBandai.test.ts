@@ -34,6 +34,10 @@ const FETCHED_AT = new Date("2026-09-04T20:00:00.000Z");
 const IN_AUGUST = new Date("2026-08-31T20:00:00.000Z");
 const ONE_PIECE_FIXTURE = loadFixture<Record<string, string>>("bandaiOnePiece.pages.json");
 const GUNDAM_FIXTURE = loadFixture<Record<string, string>>("bandaiGundam.pages.json");
+// Pages 1 and 2 of www.gundam-gcg.com/en/products/list.php, trimmed to their card
+// products, three of the rest and the pager, on 2026-12-30.
+const GUNDAM_LIST_FETCHED_AT = new Date("2026-12-30T21:30:00.000Z");
+const GUNDAM_LIST = loadFixture<Record<string, string>>("bandaiGundam.list.json");
 // world.digimoncard.com/products/, trimmed to ten of its <article> rows (boosters,
 // starter decks, a Premium Bandai pack and box, and a playmat) on 2026-09-19.
 const DIGIMON_FETCHED_AT = new Date("2026-09-19T12:00:00.000Z");
@@ -275,6 +279,88 @@ describe("bandai-gundam provider: field mapping", () => {
   });
 });
 
+describe("bandai-gundam provider: the full product list", () => {
+  const list = () => parseGundam(GUNDAM_LIST, GUNDAM_LIST_FETCHED_AT);
+
+  /** Serves the recorded pages, each as `shuffle` returns it, and counts the requests. */
+  function serve(shuffle: (html: string, page: number, round: number) => string = (html) => html) {
+    const requested: string[] = [];
+    const fetch = (async (url: string) => {
+      const page = Number(new URL(url).searchParams.get("page"));
+      const round = requested.filter((other) => other === url).length;
+      requested.push(url);
+      return new Response(shuffle(GUNDAM_LIST[`gundam-list-${page}`], page, round), { status: 200 });
+    }) as unknown as typeof globalThis.fetch;
+    const run = (contentHash?: string) =>
+      bandaiGundamProvider.fetch({ scanRunId: "test-run", fetch, now: GUNDAM_LIST_FETCHED_AT, contentHash });
+    return { requested, run };
+  }
+
+  const ROW = /<div class="productsDetail"[\s\S]*?<\/dl><\/div><\/a><\/div>/g;
+  const reversed = (html: string) => {
+    const rows = html.match(ROW) ?? [];
+    return html.replace(rows.join(""), [...rows].reverse().join(""));
+  };
+
+  it("reads every upcoming card product, where the landing page showed one", () => {
+    expect(list().map((candidate) => [candidate.code, candidate.name, candidate.date.kind === "EXACT" && candidate.date.date.toISOString().slice(0, 10)])).toEqual(
+      expect.arrayContaining([
+        ["GD09", "Newtype Resonance", "2027-07-30"],
+        ["GD08", "Astral Brightness", "2027-04-23"],
+        ["ST15", "Unicorn Awakening", "2027-04-16"],
+        ["EB02", "Cosmic Crisis", "2027-02-26"],
+        ["GD07", "Blazing Fist", "2027-01-29"],
+      ]),
+    );
+    expect(list().find((candidate) => candidate.code === "GD07")?.externalIds).toEqual({ "bandai-official": "gundam:gd07" });
+  });
+
+  it("names a product listed only by its code after its category", () => {
+    expect(list().find((candidate) => candidate.code === "ST16")?.name).toBe("Starter Deck ST16");
+  });
+
+  it("leaves out accessories and Premium Bandai goods, though they carry codes now, and undated products", () => {
+    const codes = list().map((candidate) => candidate.code);
+    for (const code of ["EVX14", "EVX15", "EVX16", "PB04", "EVX13"]) expect(codes).not.toContain(code);
+  });
+
+  it("fetches every page the pager links, and reads the same products from what it stores", async () => {
+    const { requested, run } = serve();
+    const payload = await run();
+    expect(payload.status).toBe("OK");
+    expect(requested).toEqual([1, 2].map((page) => `https://www.gundam-gcg.com/en/products/list.php?page=${page}`));
+    const codes = (candidates: Candidate[]) => candidates.map((candidate) => candidate.code).sort();
+    expect(codes(bandaiGundamProvider.parse(payload))).toEqual(codes(list()));
+  });
+
+  it("counts a list that only came in another order as unchanged", async () => {
+    expect(reversed(GUNDAM_LIST["gundam-list-1"])).not.toBe(GUNDAM_LIST["gundam-list-1"]);
+    const first = await serve().run();
+    expect((await serve(reversed).run(first.contentHash)).status).toBe("NOT_MODIFIED");
+  });
+
+  it("fetches again when a product is on two pages, because another is then on none, and gives up after three tries", async () => {
+    const [repeated] = GUNDAM_LIST["gundam-list-1"].match(ROW) as string[];
+    const overlapping = (html: string, page: number) => (page === 2 ? html.replace(ROW, repeated) : html);
+
+    const once = serve((html, page, round) => (round === 0 ? overlapping(html, page) : html));
+    expect((await once.run()).status).toBe("OK");
+    expect(once.requested).toHaveLength(4);
+
+    const always = serve(overlapping);
+    const failed = await always.run();
+    expect(failed.status).toBe("FAILED");
+    expect(failed.error).toMatch(/didn't add up/);
+    expect(always.requested).toHaveLength(6);
+  });
+
+  it("fails on a page whose rows have changed shape, rather than reading the others alone", async () => {
+    const payload = await serve((html, page) => (page === 2 ? html.replace(/productsDetail"/g, 'item"') : html)).run();
+    expect(payload.status).toBe("OK");
+    expect(() => bandaiGundamProvider.parse(payload)).toThrow(/no product rows matched/);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Union Arena
 // ---------------------------------------------------------------------------
@@ -326,6 +412,35 @@ describe("bandai-unionarena provider: field mapping", () => {
   it("ignores a row whose detail page carries no bracketed code", () => {
     expect(byName(parseUnionArena(), "Untitled Collaboration")).toBeUndefined();
     expect(parseUnionArena().every((candidate) => candidate.code)).toBe(true);
+  });
+
+  describe("prereleases", () => {
+    /** D.Gray-man's own page (release: November 20, 2026) with a status box added. */
+    const withBox = (label: string, text: string) => {
+      const [key] = Object.keys(UNION_ARENA_FIXTURE.products).filter((slug) => slug.includes("dgm-1"));
+      const box = `<div class="prodStatusBox"><dt class="prodStatusTit">${label}</dt><dd class="prodStatusContents">${text}</dd></div>`;
+      const products = { ...UNION_ARENA_FIXTURE.products, [key]: UNION_ARENA_FIXTURE.products[key] + box };
+      return parseUnionArena({ ...UNION_ARENA_FIXTURE, products }).filter((candidate) => candidate.code === "UE28BT");
+    };
+    const range = (start: string, end: string) => ({ kind: "RANGE", start: new Date(start), end: new Date(end) });
+
+    it("reads a stated pre-release date, one day or a span, as a second event of the same product", () => {
+      const [shelf, prerelease] = withBox("Pre-release date", "November 13, 2026");
+      expect(shelf).toMatchObject({ type: "SHELF", date: { kind: "EXACT", date: new Date("2026-11-20T00:00:00Z") } });
+      expect(prerelease).toMatchObject({ type: "PRERELEASE", date: { kind: "EXACT", date: new Date("2026-11-13T00:00:00Z") } });
+      expect(prerelease.externalIds).toEqual(shelf.externalIds);
+      expect(withBox("Pre-release date", "November 13 - 19, 2026")[1].date).toEqual(range("2026-11-13", "2026-11-19"));
+    });
+
+    it("reads a release event period as one only when it is over before the release", () => {
+      expect(withBox("Release Event Period", "November 13 - 19, 2026")[1]).toMatchObject({ type: "PRERELEASE" });
+      expect(withBox("Release Event Period", "November 20 - 26, 2026").map((candidate) => candidate.type)).toEqual(["SHELF"]);
+    });
+
+    it("emits none for other boxes or an unreadable date", () => {
+      expect(withBox("MSRP", "November 13, 2026")).toHaveLength(1);
+      expect(withBox("Pre-release date", "TBA")).toHaveLength(1);
+    });
   });
 
   it("tolerates a product missing from a replayed payload without inventing drift", () => {
@@ -421,6 +536,11 @@ describe("Bandai providers: a page redesign fails loudly", () => {
   it("raises ParseError when rows survive but the dates move", () => {
     const stripped = ONE_PIECE_FIXTURE["op-products-1"].replace(/<p class="linkListColDate"[\s\S]*?<\/p>/g, "");
     expect(() => parseOnePiece({ "op-products-1": stripped })).toThrow(/none carried a release date/);
+  });
+
+  it("raises ParseError when one page of several stops matching, so its products don't look withdrawn", () => {
+    const pages = { ...ONE_PIECE_FIXTURE, "op-products-2": "<html><body><p>hello</p></body></html>" };
+    expect(() => parseOnePiece(pages)).toThrow(/no product rows matched/);
   });
 
   it("names the provider and the field on the error, so a run diff can say what broke", () => {

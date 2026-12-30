@@ -243,6 +243,23 @@ export type Candidate = {
   productKind?: string;
 };
 
+/**
+ * Part of a provider's data that couldn't be fetched or read while the rest
+ * could. What it said before still stands, and admins are told
+ * (lib/ingest/coverage.ts).
+ */
+export type PartProblem = {
+  /** Names the part, the same way every night: "category 86", "page wp-lorcana". */
+  part: string;
+  message: string;
+  /**
+   * The products affected, by the provider's own ids, when only some of a game's
+   * were unreadable. Leave it out when nothing at all was read for the game: a
+   * game a provider yields nothing for already counts as not read.
+   */
+  externalIds?: string[];
+};
+
 // ---------------------------------------------------------------------------
 // Stage 3 output: resolved candidates
 // ---------------------------------------------------------------------------

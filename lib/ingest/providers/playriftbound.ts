@@ -10,6 +10,7 @@ import {
   notModifiedPayload,
   okPayload,
   parseCandidateDateText,
+  parseDaySpanText,
   parseErrorFor,
 } from "./shared";
 import type { FetchContext, Provider } from "./types";
@@ -185,30 +186,70 @@ const CODE_LINE = /^3-Letter Code:\s*(.+)$/i;
 const PRERELEASE_LINE = /^Pre-Rift:\s*(.+)$/i;
 const RELEASE_LINE = /^Release:\s*(.+)$/i;
 
-/**
- * Riot writes a Pre-Rift window as "April 23-29, 2027" -- a same-month day
- * range with no space around the inner hyphen, which is not a shape
- * parseCandidateDateText's RANGE_SPLIT recognises (it requires a spaced
- * hyphen, on purpose, so it never misreads "2026-07-25"). Rewriting it into a
- * form RANGE_SPLIT already handles is simpler than teaching the shared parser
- * a format only this one source uses.
- */
-const SAME_MONTH_DAY_RANGE = /^([A-Za-z]+)\s+(\d{1,2})\s*-\s*(\d{1,2}),\s*(\d{4})$/;
-
-function parsePreRiftDate(raw: string): CandidateDate {
-  const text = raw.trim().replace(/\s+/g, " ");
-  const match = SAME_MONTH_DAY_RANGE.exec(text);
-  if (!match) return parseCandidateDateText(text);
-  const [, month, startDay, endDay, year] = match;
-  return parseCandidateDateText(`${month} ${startDay}, ${year} - ${month} ${endDay}, ${year}`);
-}
-
 /** "The Reckoning" -> "the-reckoning", for an external id that reads sensibly next to the article slug. */
 function slugifyName(name: string): string {
   return name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+type SectionProduct = {
+  name: string;
+  code: string | null;
+  release: CandidateDate | null;
+  prerelease: CandidateDate | null;
+};
+
+/**
+ * The products in one set's section, which runs to the next <h2>: the set
+ * itself, then any <h3> product with an info list of its own.
+ *
+ * "Set 6: Legacy" is followed by an h3 "Proving Grounds, 2nd Edition" with its
+ * own "3-Letter Code: PG2" and "Release: February 19, 2027". Reading those as
+ * the set's once made Legacy release on 2027-02-19. So the set's own facts come
+ * first in its section, the first value of each wins, and a *different* code
+ * line means the section has moved on to another product, named by the h3 above
+ * it. Most h3s are commentary and state no code, so they yield nothing.
+ */
+function readSection($: cheerio.CheerioAPI, heading: Parameters<cheerio.CheerioAPI>[0], setName: string): SectionProduct[] {
+  let current: SectionProduct = { name: setName, code: null, release: null, prerelease: null };
+  const products = [current];
+  let subheading: string | null = null;
+
+  for (const sibling of $(heading).nextUntil("h2").get()) {
+    const nodes = $(sibling).is("h3") ? [sibling] : $(sibling).find("h3, li").get();
+    for (const node of nodes) {
+      const text = $(node).text().replace(/\s+/g, " ").trim();
+      if (node.tagName === "h3") {
+        subheading = text;
+        continue;
+      }
+
+      const code = CODE_LINE.exec(text)?.[1].trim();
+      if (code) {
+        if (current.code !== null && code !== current.code) {
+          // Without a heading there is no name to give it. Its facts are still
+          // not the previous product's, so they are read and then dropped.
+          current = { name: subheading ?? "", code, release: null, prerelease: null };
+          products.push(current);
+        }
+        current.code = code;
+        continue;
+      }
+
+      const prerelease = PRERELEASE_LINE.exec(text)?.[1];
+      if (prerelease) {
+        current.prerelease ??= parseDaySpanText(prerelease);
+        continue;
+      }
+
+      const release = RELEASE_LINE.exec(text)?.[1];
+      if (release) current.release ??= parseCandidateDateText(release.replace(/\s*\([^)]*\)\s*$/, ""));
+    }
+  }
+
+  return products.filter((product) => !isPlaceholderName(product.name));
 }
 
 function parseArticle(args: { slug: string; html: string; url: string; fetchedAt: Date }): Candidate[] {
@@ -227,69 +268,20 @@ function parseArticle(args: { slug: string; html: string; url: string; fetchedAt
     // reason: refusing it here is what stops it becoming an identity key.
     if (isPlaceholderName(name)) return;
 
-    // Everything between this heading and the next h2 is this set's section,
-    // regardless of how many <h3> subsections and paragraphs sit in between.
-    // Collected into plain text first, and only then scanned in an ordinary
-    // loop: assigning the result variables from inside the .each() callback
-    // itself defeats TypeScript's narrowing of them below (they come back
-    // widened to their declared type only, never `never`, but the compiler
-    // can no longer see that `releaseDate &&` actually excludes `null`).
-    const liTexts: string[] = [];
-    $(heading)
-      .nextUntil("h2")
-      .find("li")
-      .each((_, li) => {
-        liTexts.push($(li).text().replace(/\s+/g, " ").trim());
-      });
+    for (const product of readSection($, heading, name)) {
+      const externalIds = { [ORIGIN]: `${slug}:${slugifyName(product.name)}` };
+      const base = { origin: ORIGIN, game: GAME, name: product.name, code: product.code, region: "GLOBAL" as const, url };
+      const { release, prerelease } = product;
 
-    let code: string | null = null;
-    let releaseDate: CandidateDate | null = null;
-    let prereleaseDate: CandidateDate | null = null;
-
-    // First value wins, and a second product's own info list ends the read.
-    //
-    // A set's section runs to the next <h2>, so it also holds whatever <h3>
-    // products the post discusses under it -- and those carry an info list of
-    // their own. "Set 6: Legacy" is followed by an h3 "Proving Grounds, 2nd
-    // Edition" with its own "3-Letter Code: PG2" and "Release: February 19, 2027".
-    // Letting the last line win made Legacy release on 2027-02-19 (and would have
-    // renamed its code to PG2): a wrong date from the one tier that publishes on
-    // its own under G1, held only because the gate saw two independent origins
-    // disagree with it. The set's own facts always come first in its section, so
-    // the first occurrence of each is the set's, and a *different* code line
-    // means the section has moved on to another product.
-    for (const text of liTexts) {
-      const codeMatch = CODE_LINE.exec(text);
-      if (codeMatch) {
-        const found = codeMatch[1].trim();
-        if (code !== null && found !== code) break;
-        code = found;
-        continue;
+      if (release && release.kind !== "TBD" && isRecentEnough(release, fetchedAt)) {
+        candidates.push({ ...base, externalIds: { ...externalIds }, date: release, type: "SHELF" });
       }
-
-      const prereleaseMatch = PRERELEASE_LINE.exec(text);
-      if (prereleaseMatch) {
-        prereleaseDate ??= parsePreRiftDate(prereleaseMatch[1]);
-        continue;
+      // Unlike the shelf date, a dateless Pre-Rift is not worth an event: "this
+      // set will have a Pre-Rift at some point" is not news, and every other
+      // origin already covers "announced but undated" for the shelf date.
+      if (prerelease && prerelease.kind !== "TBD" && isRecentEnough(prerelease, fetchedAt)) {
+        candidates.push({ ...base, externalIds: { ...externalIds }, date: prerelease, type: "PRERELEASE" });
       }
-
-      const releaseMatch = RELEASE_LINE.exec(text);
-      if (releaseMatch) {
-        releaseDate ??= parseCandidateDateText(releaseMatch[1].replace(/\s*\([^)]*\)\s*$/, ""));
-      }
-    }
-
-    const externalIds = { [ORIGIN]: `${slug}:${slugifyName(name)}` };
-    const base = { origin: ORIGIN, game: GAME, name, code, region: "GLOBAL" as const, url };
-
-    if (releaseDate && releaseDate.kind !== "TBD" && isRecentEnough(releaseDate, fetchedAt)) {
-      candidates.push({ ...base, externalIds: { ...externalIds }, date: releaseDate, type: "SHELF" });
-    }
-    // Unlike the shelf date, a dateless Pre-Rift is not worth an event: "this
-    // set will have a Pre-Rift at some point" is not news, and every other
-    // origin already covers "announced but undated" for the shelf date.
-    if (prereleaseDate && prereleaseDate.kind !== "TBD" && isRecentEnough(prereleaseDate, fetchedAt)) {
-      candidates.push({ ...base, externalIds: { ...externalIds }, date: prereleaseDate, type: "PRERELEASE" });
     }
   });
 
@@ -334,7 +326,8 @@ export const playriftboundProvider: Provider = {
   origin: ORIGIN,
   tier: "OFFICIAL",
   games: [GAME],
-  parserVersion: 1,
+  parserVersion: 2,
+  listsFullRange: true,
   fetch: fetchPlayriftbound,
   parse: parsePlayriftbound,
 };

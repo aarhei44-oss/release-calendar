@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildAdminAlert, runAdminAlertPass, type AlertItem } from "@/lib/ingest/alerts";
+import { buildAdminAlert, runAdminAlertPass, type AlertGap, type AlertItem } from "@/lib/ingest/alerts";
 import type { RunDiffChange } from "@/lib/ingest/types";
 import { prisma } from "@/lib/prisma";
 
@@ -25,9 +25,13 @@ function item(overrides: Partial<AlertItem> = {}): AlertItem {
   };
 }
 
+function gap(check: AlertGap["check"], summary: string, closedNote: string | null = null): AlertGap {
+  return { check, summary, closedNote, closedAt: closedNote ? NOW : null };
+}
+
 describe("buildAdminAlert", () => {
   it("is nothing when there is nothing to say", () => {
-    expect(buildAdminAlert({ items: [], cleanups: [], merges: [], cancelled: [], freshness: QUIET })).toBeNull();
+    expect(buildAdminAlert({ items: [], gaps: [], cleanups: [], merges: [], cancelled: [], freshness: QUIET })).toBeNull();
   });
 
   it("puts every kind of news in one message, each under its own heading", () => {
@@ -37,6 +41,13 @@ describe("buildAdminAlert", () => {
         item({ id: "2", reason: "LARGE_SHIFT", summary: "moved. Applies on 2026-06-13", eventType: "PRERELEASE", eventRegion: "JP" }),
         item({ id: "3", reason: "LARGE_SHIFT", resolvedAt: NOW, resolvedNote: "Dropped: gone." }),
         item({ id: "4", reason: "REMOVED_FROM_OFFICIAL", summary: "no longer lists it" }),
+      ],
+      gaps: [
+        gap("PARTIAL_FAILURE", "tcgcsv, category 86: HTTP 500"),
+        gap("SUDDEN_DROP", "shop, Test Game: 3 products, usually 20"),
+        gap("EMPTY_GAME", "Test Game has nothing upcoming"),
+        gap("EMPTY_GAME", "Other Game has nothing upcoming", "Other Game has upcoming releases again"),
+        gap("MISSING_FROM_OFFICIAL", "New Box (Test Game): on TCGplayer since 2026-06-01, not read from maker"),
       ],
       cleanups: [
         {
@@ -53,7 +64,7 @@ describe("buildAdminAlert", () => {
       cancelled: ["Gone Set (Test Game)"],
       freshness: { alarmLines: ["wiki: no successful fetch for 50h"], recovered: ["shop"] },
     });
-    expect(alert?.subject).toBe("Release Watcher: 10 ingest updates");
+    expect(alert?.subject).toBe("Release Watcher: 15 ingest updates");
     for (const expected of [
       "Marked cancelled (1):\n- Gone Set (Test Game)",
       "New date conflicts (1):\n- Test Set (Test Game): a says",
@@ -66,6 +77,11 @@ describe("buildAdminAlert", () => {
         "with 7 comments, notes, follows, reactions and dismissals; 20 products, 40 stored pages and 5 old runs.",
       "Sources that can't be read (1):\n- wiki: no successful fetch for 50h",
       "Sources working again (1):\n- shop",
+      "Sources that can only partly be read (1):\n- tcgcsv, category 86: HTTP 500",
+      "Sources that suddenly list far fewer products (1):\n- shop, Test Game: 3 products, usually 20",
+      "Games with nothing upcoming (1):\n- Test Game has nothing upcoming",
+      "Games with nothing upcoming, over (1):\n- Other Game has upcoming releases again",
+      "On TCGplayer for a week, but not on the official page (1):\n- New Box (Test Game): on TCGplayer since",
     ]) {
       expect(alert?.body).toContain(expected);
     }
@@ -74,7 +90,7 @@ describe("buildAdminAlert", () => {
   it("says a stopped cleanup deleted nothing, why, and that it will be tried again", () => {
     const cleanup = { cutoff: new Date("2026-05-01T00:00:00Z"), counts: null, note: "it would have deleted 1 upcoming: X" };
     const bodyFor = (status: "REFUSED" | "FAILED") =>
-      buildAdminAlert({ items: [], cleanups: [{ ...cleanup, status }], merges: [], cancelled: [], freshness: QUIET })?.body;
+      buildAdminAlert({ items: [], gaps: [], cleanups: [{ ...cleanup, status }], merges: [], cancelled: [], freshness: QUIET })?.body;
     expect(bodyFor("REFUSED")).toContain(
       "- Releases before 2026-05-01: stopped, nothing was deleted, because it would have deleted 1 upcoming: X. The next run tries again.",
     );
@@ -83,7 +99,7 @@ describe("buildAdminAlert", () => {
 
   it("lists the first ten of a kind and counts the rest", () => {
     const items = Array.from({ length: 13 }, (_, index) => item({ id: String(index) }));
-    const body = buildAdminAlert({ items, cleanups: [], merges: [], cancelled: [], freshness: QUIET })?.body ?? "";
+    const body = buildAdminAlert({ items, gaps: [], cleanups: [], merges: [], cancelled: [], freshness: QUIET })?.body ?? "";
     expect(body.match(/^- Test Set/gm)).toHaveLength(10);
     expect(body).toContain("- and 3 more");
   });
@@ -128,6 +144,18 @@ describe("runAdminAlertPass", () => {
 
     await prisma.reviewItem.update({ where: { id }, data: { resolvedAt: NOW, resolvedNote: "Ended: agreed." } });
     expect((await pass())?.body).toContain("Ended: agreed.");
+    expect(await pass()).toBeNull();
+    expect(dispatchAdminAlarm).toHaveBeenCalledTimes(2);
+  });
+
+  it("announces a suspected gap once when it opens and once when it closes", async () => {
+    const summary = `${name}: 3 products, usually 20`;
+    const { id } = await prisma.coverageGap.create({ data: { check: "SUDDEN_DROP", subject: name, summary, openedAt: NOW } });
+    expect((await pass())?.body).toContain(summary);
+    expect(await pass()).toBeNull();
+
+    await prisma.coverageGap.update({ where: { id }, data: { closedAt: NOW, closedNote: `${name}: back to its usual number` } });
+    expect((await pass())?.body).toContain("back to its usual number");
     expect(await pass()).toBeNull();
     expect(dispatchAdminAlarm).toHaveBeenCalledTimes(2);
   });

@@ -329,6 +329,18 @@ describe("what is deleted", () => {
   });
 });
 
+describe("suspected gaps", () => {
+  it("are deleted 90 days after they closed, and kept while open", async () => {
+    await prisma.coverageGap.deleteMany();
+    for (const [subject, days] of [["old", 91], ["recent", 89], ["open", null]] as const) {
+      const closedAt = days === null ? null : daysAgo(days);
+      await prisma.coverageGap.create({ data: { check: "SUDDEN_DROP", subject, summary: subject, openedAt: daysAgo(200), closedAt } });
+    }
+    await runMonthlyCleanup({ now: NOW });
+    expect((await prisma.coverageGap.findMany()).map((gap) => gap.subject).sort()).toEqual(["open", "recent"]);
+  });
+});
+
 describe("safety", () => {
   const moveTo = (day: string) => ({
     reason: "LARGE_SHIFT" as const,

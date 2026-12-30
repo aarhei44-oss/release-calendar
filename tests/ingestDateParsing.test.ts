@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseFlexibleDate } from "@/lib/ingest/dateParsing";
+import { parseDaySpanText } from "@/lib/ingest/providers/shared";
 
 describe("parseFlexibleDate", () => {
   it("parses 'Month Day, Year' as EXACT", () => {
@@ -69,5 +70,24 @@ describe("parseFlexibleDate", () => {
 
   it("falls back to TBD for an invalid calendar date", () => {
     expect(parseFlexibleDate("February 30, 2024").dateType).toBe("TBD");
+  });
+});
+
+describe("parseDaySpanText", () => {
+  const range = (start: string, end: string) => ({ kind: "RANGE", start: new Date(start), end: new Date(end) });
+
+  it("reads a span within a month, spaced or not", () => {
+    expect(parseDaySpanText("June 11 - 17, 2027")).toEqual(range("2027-06-11", "2027-06-17"));
+    expect(parseDaySpanText("April 23-29, 2027")).toEqual(range("2027-04-23", "2027-04-29"));
+  });
+
+  it("reads one across months, and one across the year end, where the year is the last day's", () => {
+    expect(parseDaySpanText("April 30 - May 6, 2027")).toEqual(range("2027-04-30", "2027-05-06"));
+    expect(parseDaySpanText("December 29 - January 4, 2027")).toEqual(range("2026-12-29", "2027-01-04"));
+  });
+
+  it("reads anything else as the ordinary parser does", () => {
+    expect(parseDaySpanText("June 11, 2027")).toEqual({ kind: "EXACT", date: new Date("2027-06-11") });
+    expect(parseDaySpanText("TBA")).toEqual({ kind: "TBD" });
   });
 });

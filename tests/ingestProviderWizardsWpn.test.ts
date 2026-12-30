@@ -7,8 +7,8 @@ import {
   setNameFromTitle,
   wizardsWpnProvider,
 } from "@/lib/ingest/providers/wizardsWpn";
-import { ORIGINS, originsAreIndependent, type Candidate } from "@/lib/ingest/types";
-import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
+import { ORIGINS, originsAreIndependent, type Candidate, type PartProblem } from "@/lib/ingest/types";
+import { loadFixture, parseFixture, payloadFor } from "./fixtures/ingest/helpers";
 
 /**
  * wizardsWpn.pages.json is a trimmed recording of wpn.wizards.com/en/news and its
@@ -288,9 +288,14 @@ describe("wizards-wpn provider: a site redesign fails loudly", () => {
     }
   });
 
-  it("tolerates one table-less page among good ones", () => {
+  it("reads the good pages when one has no table, and reports that one by its id", () => {
     const pages = { ...FIXTURE.pages, "other-dates-and-details": "<html><head><title>x</title></head><body></body></html>" };
-    expect(parse({ index: FIXTURE.index, pages })).toHaveLength(6);
+    const problems: PartProblem[] = [];
+    const payload = payloadFor(wizardsWpnProvider.key, { index: FIXTURE.index, pages }, FETCHED_AT);
+    expect(wizardsWpnProvider.parse(payload, (problem) => problems.push(problem))).toHaveLength(6);
+    expect(problems).toEqual([
+      { part: "page other-dates-and-details", message: "it has no key-dates table", externalIds: ["other-dates-and-details"] },
+    ]);
   });
 
   it("tolerates an index with links but no pages fetched, as on a replay of a trimmed payload", () => {

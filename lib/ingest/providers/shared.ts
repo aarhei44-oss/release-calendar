@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { ProviderStatus } from "@/app/generated/prisma/client";
 import { parseFlexibleDate } from "@/lib/ingest/dateParsing";
 import { emptyBody, packPayloadBody } from "../fetch";
@@ -67,6 +68,35 @@ export function parseCandidateDateText(raw: string): CandidateDate {
   }
 
   return parseSingleDateText(text);
+}
+
+/** "April 23-29, 2027" / "June 11 - 17, 2027" */
+const SAME_MONTH_DAY_RANGE = /^([A-Za-z]+)\s+(\d{1,2})\s*-\s*(\d{1,2}),\s*(\d{4})$/;
+/** "April 30 - May 6, 2027", where the year belongs to the last day. */
+const CROSS_MONTH_DAY_RANGE = /^([A-Za-z]+\s+\d{1,2})\s*-\s*([A-Za-z]+\s+\d{1,2}),\s*(\d{4})$/;
+
+/**
+ * As parseCandidateDateText, for publishers that state a span of days with the
+ * year only once. Both forms are rewritten into one that function understands.
+ */
+export function parseDaySpanText(raw: string): CandidateDate {
+  const text = raw.trim().replace(/\s+/g, " ");
+
+  const sameMonth = SAME_MONTH_DAY_RANGE.exec(text);
+  if (sameMonth) {
+    const [, month, startDay, endDay, year] = sameMonth;
+    return parseCandidateDateText(`${month} ${startDay}, ${year} - ${month} ${endDay}, ${year}`);
+  }
+
+  const crossMonth = CROSS_MONTH_DAY_RANGE.exec(text);
+  if (crossMonth) {
+    const [, start, end, year] = crossMonth;
+    const span = parseCandidateDateText(`${start}, ${year} - ${end}, ${year}`);
+    // Read back as one day, it ran backwards: "December 29 - January 4, 2027" began the year before.
+    return span.kind === "RANGE" ? span : parseCandidateDateText(`${start}, ${Number(year) - 1} - ${end}, ${year}`);
+  }
+
+  return parseCandidateDateText(text);
 }
 
 function parseSingleDateText(raw: string): CandidateDate {
@@ -165,6 +195,39 @@ export function notModifiedPayload(args: {
     status: "NOT_MODIFIED",
     etag: args.etag ?? null,
   };
+}
+
+/**
+ * What a payload stores in place of a part that couldn't be fetched, so that
+ * parsing it (now or on a replay) knows the part was lost rather than absent.
+ */
+export const failedPartSchema = z.strictObject({ error: z.string() });
+export type FailedPart = z.infer<typeof failedPartSchema>;
+
+/** Failed parts before the whole source is taken to be down, and waiting out more timeouts is pointless. */
+export const MAX_FAILED_PARTS = 2;
+
+/**
+ * Fetches a provider's parts one by one, storing a FailedPart for one that
+ * fails. Throws instead when more than MAX_FAILED_PARTS do, or all of them.
+ */
+export async function fetchParts<Part, Value>(
+  parts: readonly Part[],
+  keyOf: (part: Part) => string,
+  fetchOne: (part: Part) => Promise<Value>,
+): Promise<Record<string, Value | FailedPart>> {
+  const stored: Record<string, Value | FailedPart> = {};
+  let failed = 0;
+  for (const part of parts) {
+    try {
+      stored[keyOf(part)] = await fetchOne(part);
+    } catch (error) {
+      failed += 1;
+      if (failed > MAX_FAILED_PARTS || failed === parts.length) throw error;
+      stored[keyOf(part)] = { error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  return stored;
 }
 
 /**

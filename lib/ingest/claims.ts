@@ -164,6 +164,12 @@ export function buildStandingClaims(params: {
   observed: ObservedClaim[];
   /** Keyed by origin. An origin missing here has never been read, so it can neither stand nor withdraw. */
   reads: Map<Origin, OriginReads>;
+  /**
+   * Origins that were read this run except for this product's own row. What they
+   * said about it before is restated, so that it goes on standing after a run
+   * that counts as having read them.
+   */
+  unreadable?: ReadonlySet<Origin>;
   /** The date the event shows now, which settles which of a source's two dates is weighed. */
   showing?: CandidateDate | null;
   now: Date;
@@ -209,6 +215,22 @@ export function buildStandingClaims(params: {
       confidenceWeight: claim.confidenceWeight,
       url: claim.url,
     });
+  }
+
+  for (const origin of params.unreadable ?? []) {
+    if (entries.has(origin) || !reads.get(origin)?.readNow) continue;
+    for (const claim of previous.get(origin) ?? []) {
+      add({
+        origin,
+        tier: claim.tier,
+        date: claimDateFromStored(claim),
+        heldSince: heldSince(claim),
+        seenInCurrentRun: true,
+        lastSeenAt: now,
+        confidenceWeight: claim.confidenceWeight,
+        url: claim.url,
+      });
+    }
   }
 
   for (const [origin, claims] of byOrigin) {

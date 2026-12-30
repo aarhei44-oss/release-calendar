@@ -14,6 +14,7 @@ import type {
   getLastScheduledRun,
   listDecisionLog,
   listNewsSourceHealth,
+  listCoverageGaps,
   getTrafficReport,
 } from "./actions";
 
@@ -47,6 +48,7 @@ type Props = {
   scheduledRunStaleHours: number;
   decisionLog: Awaited<ReturnType<typeof listDecisionLog>>;
   newsSourceHealth: Awaited<ReturnType<typeof listNewsSourceHealth>>;
+  coverageGaps: Awaited<ReturnType<typeof listCoverageGaps>>;
   traffic: Awaited<ReturnType<typeof getTrafficReport>>;
 };
 
@@ -60,6 +62,7 @@ export function AdminTabs({
   scheduledRunStaleHours,
   decisionLog,
   newsSourceHealth,
+  coverageGaps,
   traffic,
 }: Props) {
   const [active, setActive] = useState<AdminTab>("profiles");
@@ -177,6 +180,7 @@ export function AdminTabs({
             lastScheduledRun={lastScheduledRun}
             scheduledRunStaleHours={scheduledRunStaleHours}
             newsSourceHealth={newsSourceHealth}
+            coverageGaps={coverageGaps}
           />
         </div>
       )}

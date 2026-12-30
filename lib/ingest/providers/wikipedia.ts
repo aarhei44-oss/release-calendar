@@ -1,4 +1,3 @@
-import type { Candidate, RawPayloadRecord } from "../types";
 import { fetchWikiPages, parseWikiPayload, type WikiPageSpec } from "./mediawiki";
 import type { FetchContext, Provider } from "./types";
 
@@ -99,8 +98,8 @@ export const wikipediaProvider: Provider = {
   origin: "wikipedia",
   tier: "COMMUNITY",
   games: [...new Set(WIKIPEDIA_PAGES.map((page) => page.game))],
-  parserVersion: 1,
+  parserVersion: 2,
   fetch: (ctx: FetchContext) => fetchWikiPages(PROVIDER_KEY, WIKIPEDIA_PAGES, ctx),
-  parse: (payload: RawPayloadRecord): Candidate[] =>
-    parseWikiPayload({ providerKey: PROVIDER_KEY, origin: "wikipedia", specs: WIKIPEDIA_PAGES, payload }),
+  parse: (payload, report) =>
+    parseWikiPayload({ providerKey: PROVIDER_KEY, origin: "wikipedia", specs: WIKIPEDIA_PAGES, payload, report }),
 };

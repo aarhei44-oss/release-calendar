@@ -184,6 +184,7 @@ model TcgProfileInstall {
   newsFeedSources NewsFeedSource[]
   providerReads   ProviderRead[]
   productMerges   ProductMerge[]
+  coverageGaps    CoverageGap[]
 
   @@index([packageId])
 }
@@ -514,6 +515,10 @@ model ProviderRun {
   etag        String?
   /// How many Candidates the parse yielded; 0 with status OK is itself a signal worth alerting on.
   candidates  Int            @default(0)
+  /// Distinct products read per game and month (ProductCounts in
+  /// lib/ingest/coverage.ts), for spotting a sudden drop. Null when nothing new was read, or for
+  /// a run from before this was counted.
+  productCounts Json?
   error       String?
   startedAt   DateTime
   finishedAt  DateTime?
@@ -629,6 +634,44 @@ model DeletedRelease {
   deletedAt  DateTime
 
   @@unique([origin, externalId, type, region])
+}
+
+enum CoverageCheck {
+  /// A provider yields under half its usual number of products for a game.
+  SUDDEN_DROP
+  /// TCGplayer has listed an upcoming product for a week that the official page lacks.
+  MISSING_FROM_OFFICIAL
+  /// A game has nothing upcoming.
+  EMPTY_GAME
+  /// Part of a provider's data can't be fetched or read while the rest can.
+  PARTIAL_FAILURE
+}
+
+/// Something the calendar may be missing, found by the pipeline checking itself
+/// (lib/ingest/coverage.ts). Open for as long as it holds; admins are told when it
+/// starts and when it ends, and nothing waits on them.
+model CoverageGap {
+  id                  String        @id @default(cuid())
+  check               CoverageCheck
+  /// What it is about, the same every night: a provider and game, a provider and
+  /// part, a product id or an install id.
+  subject             String
+  /// The game, for the checks that are about one.
+  tcgProfileInstallId String?
+  summary             String
+  openedAt            DateTime
+  closedAt            DateTime?
+  closedNote          String?
+  startNotifiedAt     DateTime?
+  endNotifiedAt       DateTime?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  install TcgProfileInstall? @relation(fields: [tcgProfileInstallId], references: [id], onDelete: Cascade)
+
+  // Every run reads "everything still open", so closedAt leads.
+  @@index([closedAt])
+  @@index([tcgProfileInstallId])
 }
 
 /// Last-seen ETag per provider, so a conditional GET survives across runs.

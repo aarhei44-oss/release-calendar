@@ -2,7 +2,7 @@ import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import { cleanCandidateNaming } from "./displayName";
 import type { Provider } from "./providers/types";
-import type { Candidate, RawPayloadRecord } from "./types";
+import type { Candidate, PartProblem, RawPayloadRecord } from "./types";
 
 /**
  * Stage 2: turn stored payloads into validated Candidates.
@@ -105,7 +105,11 @@ export function decodePayloadBody(payload: RawPayloadRecord): unknown {
  * the caller sees a ParseError either way and never has to distinguish "the
  * parser blew up" from "the parser lied" at the call site.
  */
-export function normalizePayload(payload: RawPayloadRecord, provider: Provider): Candidate[] {
+export function normalizePayload(
+  payload: RawPayloadRecord,
+  provider: Provider,
+  report?: (problem: PartProblem) => void,
+): Candidate[] {
   if (payload.providerKey !== provider.key) {
     throw new ParseError(
       provider.key,
@@ -116,7 +120,7 @@ export function normalizePayload(payload: RawPayloadRecord, provider: Provider):
 
   let raw: unknown;
   try {
-    raw = provider.parse(payload);
+    raw = provider.parse(payload, report);
   } catch (error) {
     if (error instanceof ParseError) throw error;
     throw new ParseError(provider.key, "parse", error instanceof Error ? error.message : String(error), {
@@ -159,6 +163,8 @@ export type NormalizeResult = {
   candidates: Candidate[];
   /** One entry per provider whose payload failed; the run continues without it (a partial run beats no run). */
   errors: Array<{ providerKey: string; path: string; message: string }>;
+  /** Parts that couldn't be read, of providers whose other parts could. */
+  problems: Array<PartProblem & { providerKey: string }>;
   /**
    * How many candidates each provider's payload yielded this run, for
    * ProviderRun.candidates (data/ingest/ingestRepo.ts's
@@ -187,6 +193,7 @@ export function normalizeRun(
 ): NormalizeResult {
   const candidates: Candidate[] = [];
   const errors: NormalizeResult["errors"] = [];
+  const problems: NormalizeResult["problems"] = [];
   const candidatesByProvider = new Map<string, number>();
 
   for (const payload of payloads) {
@@ -205,7 +212,9 @@ export function normalizeRun(
     if (payload.status === "NOT_MODIFIED" || payload.body.length === 0) continue;
 
     try {
-      const parsed = normalizePayload(payload, provider);
+      const reported: PartProblem[] = [];
+      const parsed = normalizePayload(payload, provider, (problem) => reported.push(problem));
+      problems.push(...reported.map((problem) => ({ ...problem, providerKey: payload.providerKey })));
       candidates.push(...parsed);
       candidatesByProvider.set(payload.providerKey, (candidatesByProvider.get(payload.providerKey) ?? 0) + parsed.length);
     } catch (error) {
@@ -221,5 +230,5 @@ export function normalizeRun(
     }
   }
 
-  return { candidates, errors, candidatesByProvider };
+  return { candidates, errors, problems, candidatesByProvider };
 }

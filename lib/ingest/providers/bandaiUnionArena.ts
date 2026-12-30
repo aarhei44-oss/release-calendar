@@ -2,13 +2,14 @@ import * as cheerio from "cheerio";
 import { z } from "zod";
 import { decodeValidators, encodeValidators, fetchConditional } from "../fetch";
 import { decodePayloadBody } from "../normalize";
-import type { Candidate, RawPayloadRecord } from "../types";
+import { lastDayOf, primaryDate, type Candidate, type CandidateDate, type RawPayloadRecord } from "../types";
 import {
   failedPayload,
   isRecentEnough,
   notModifiedPayload,
   okPayload,
   parseCandidateDateText,
+  parseDaySpanText,
   parseErrorFor,
 } from "./shared";
 import type { FetchContext, Provider } from "./types";
@@ -217,6 +218,35 @@ function extractCode(detailHtml: string): string | null {
   return CODE_SUFFIX.exec(text)?.[1] ?? null;
 }
 
+const PRERELEASE_LABEL = /^pre-?release date$/i;
+const RELEASE_EVENT_LABEL = /^release event period$/i;
+
+/**
+ * The prerelease a product page states, or null.
+ *
+ * Some pages say "Pre-release date" ("June 11 - 17, 2027"). Others say "Release
+ * Event Period", which is the same thing when it is over before the release
+ * (May 14 - 20 for May 21) and a launch-week event when it starts on release day
+ * (April 30 - May 6 for April 30). Only the first kind is a prerelease.
+ */
+function extractPrerelease(detailHtml: string, release: CandidateDate): CandidateDate | null {
+  const $ = cheerio.load(detailHtml);
+  let found: CandidateDate | null = null;
+  $(".prodStatusBox").each((_, box) => {
+    const label = $(box).find(".prodStatusTit").first().text().replace(/\s+/g, " ").trim();
+    const isEvent = RELEASE_EVENT_LABEL.test(label);
+    if (!isEvent && !PRERELEASE_LABEL.test(label)) return;
+
+    const date = parseDaySpanText($(box).find(".prodStatusContents").first().text());
+    const lastDay = lastDayOf(date);
+    const releaseDay = primaryDate(release);
+    if (!lastDay || (isEvent && (!releaseDay || lastDay >= releaseDay))) return;
+    found = date;
+    return false;
+  });
+  return found;
+}
+
 function decodeBandaiUnionArenaPayload(payload: RawPayloadRecord): { index: string; products: Record<string, string> } {
   const decoded = storedPayloadSchema.safeParse(decodePayloadBody(payload));
   if (!decoded.success) {
@@ -255,19 +285,23 @@ function parseBandaiUnionArena(payload: RawPayloadRecord): Candidate[] {
     if (!item.dateText) continue;
     const date = parseCandidateDateText(item.dateText);
     if (date.kind === "TBD") continue;
-    if (!isRecentEnough(date, payload.fetchedAt)) continue;
 
-    candidates.push({
+    const base = {
       origin: ORIGIN,
       game: GAME,
-      externalIds: { [ORIGIN]: `unionarena:${item.key}` },
       name: item.name,
       code,
-      date,
-      region: "GLOBAL",
-      type: "SHELF",
+      region: "GLOBAL" as const,
       url: new URL(item.href, INDEX_URL).toString(),
-    });
+    };
+    const externalIds = { [ORIGIN]: `unionarena:${item.key}` };
+    if (isRecentEnough(date, payload.fetchedAt)) {
+      candidates.push({ ...base, externalIds: { ...externalIds }, date, type: "SHELF" });
+    }
+    const prerelease = extractPrerelease(detailHtml, date);
+    if (prerelease && isRecentEnough(prerelease, payload.fetchedAt)) {
+      candidates.push({ ...base, externalIds: { ...externalIds }, date: prerelease, type: "PRERELEASE" });
+    }
   }
 
   return candidates;
@@ -278,7 +312,8 @@ export const bandaiUnionArenaProvider: Provider = {
   origin: ORIGIN,
   tier: "OFFICIAL",
   games: [GAME],
-  parserVersion: 1,
+  parserVersion: 2,
+  listsFullRange: true,
   fetch: fetchBandaiUnionArena,
   parse: parseBandaiUnionArena,
 };

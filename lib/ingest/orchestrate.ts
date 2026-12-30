@@ -15,12 +15,13 @@ import { applyVerdicts, type ApplyItem, type OpenReviewItem } from "./apply";
 import { buildStandingClaims, type OriginReads } from "./claims";
 import { findReturning, runMonthlyCleanup } from "./cleanup";
 import { isRecentEnough } from "./cutoff";
+import { countProducts, runCoverageChecks } from "./coverage";
 import { derivePrereleaseEvents } from "./derivePrereleases";
 import { evaluateGate } from "./gate";
 import { collectAmbiguousCodes, collectListedIds, normalizeSetCode, resolveSetIdentity } from "./identity";
 import { mergeDuplicateProducts } from "./merge";
 import { chooseNaming } from "./naming";
-import { normalizePayload, normalizeRun } from "./normalize";
+import { normalizePayload, normalizeRun, type NormalizeResult } from "./normalize";
 import { runReleaseLifecycle, type ReleasedEvent } from "./releaseLifecycle";
 import { toScanChanges } from "./notifications";
 import { expectedPrereleaseDates, type PrereleaseProduct } from "./prerelease";
@@ -485,15 +486,20 @@ export async function runStagesFromPayloads(params: {
   let unread = await loadUnreadPayloads({ installs, reads, fetched: payloads, providerKeys: params.providerKeys });
 
   // ---- Stage 2: Normalize ----
-  const { candidates, errors, candidatesByProvider } = normalizeRun(payloads, getProvider);
+  const { candidates, errors, problems, candidatesByProvider } = normalizeRun(payloads, getProvider);
   const fetchedNow = new Set(candidatesByProvider.keys());
+  const productCounts = countProducts({ providerKeys: fetchedNow, candidates, problems });
   for (const { payload, installs: readers } of unread) {
     const reread = normalizeRun([payload], getProvider);
     const games = new Set(readers.map((install) => install.package.slug));
     candidates.push(...reread.candidates.filter((candidate) => games.has(candidate.game)));
     errors.push(...reread.errors);
+    problems.push(...reread.problems);
     for (const key of reread.candidatesByProvider.keys()) candidatesByProvider.set(key, reread.candidates.length);
   }
+  // Providers whose current page was read, whichever run stored it. The fallbacks
+  // below stand in for a page that can't be, so they say nothing about it.
+  const currentlyRead = new Set(candidatesByProvider.keys());
   const fallbacks = await loadLastReadablePayloads({
     installs,
     reads,
@@ -535,9 +541,16 @@ export async function runStagesFromPayloads(params: {
   // correctly left alone rather than overwritten with a stale zero.
   for (const [providerKey, count] of candidatesByProvider) {
     if (!fetchedNow.has(providerKey)) continue; // re-read from an earlier run's payload
-    await ingestRepo.updateProviderRunCandidateCount({ scanRunId, providerKey, candidates: count }).catch(() => {
-      totals.errors += 1;
-    });
+    await ingestRepo
+      .updateProviderRunCandidateCount({
+        scanRunId,
+        providerKey,
+        candidates: count,
+        productCounts: productCounts.get(providerKey),
+      })
+      .catch(() => {
+        totals.errors += 1;
+      });
   }
 
   // ---- Stage 2b: presentational backfill from providers that didn't change. ----
@@ -556,6 +569,7 @@ export async function runStagesFromPayloads(params: {
   // ---- Stage 3, per install: Identity ----
   const work: GateWork[] = [];
   const readsByInstall = new Map<string, InstallReads>();
+  const unreadableRows = new Map<string, Set<Origin>>();
   const returning = findReturning(candidates, await cleanupRepo.listDeletedReleases(), now);
   for (const install of installs) {
     const forInstall = candidates.filter((candidate) => candidate.game === install.package.slug);
@@ -588,6 +602,7 @@ export async function runStagesFromPayloads(params: {
     });
     totals.productSetsMerged += merges.merged;
     totals.errors += merges.errors;
+    await collectUnreadableRows(install.id, problems, unreadableRows);
     if (current.length === 0) continue;
 
     const { resolved, newlyPinned } = await resolveInstallCandidates(install.id, current, totals);
@@ -649,6 +664,7 @@ export async function runStagesFromPayloads(params: {
         now,
         expectedDates,
         reads: readsByInstall.get(install.id)?.byOrigin ?? new Map(),
+        unreadable: unreadableRows.get(group.productSetId),
         openItems,
       });
       seenEventIds.add(item.releaseEventId);
@@ -746,6 +762,19 @@ export async function runStagesFromPayloads(params: {
   const lifecycle = await runReleaseLifecycle({ installIds, now });
   totals.eventsReleased = lifecycle.released.length;
   totals.errors += lifecycle.errors;
+
+  // ---- Stage 5d: is anything missing? ----
+  // Last, so it sees the calendar as this run leaves it. It only records what it
+  // finds, for the alert at the end of a live run, so a failure here is logged
+  // and costs the run nothing.
+  await runCoverageChecks({ now, scanRunId, installs, currentlyRead, productCounts, problems }).catch((error) => {
+    logEvent({
+      action: "ingest.coverageChecks",
+      scanRunId,
+      outcome: "error",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
 
   // Repairing a wrong cancellation is not news, and neither is the repaired
   // event then turning out to have shipped.
@@ -891,6 +920,28 @@ function summarizeReads(params: {
     result.byOrigin.set(provider.origin, origin);
   }
   return result;
+}
+
+/**
+ * Adds the products whose own row an origin couldn't be read for, by the ids the
+ * parser could still make out. A row that never matched a product has no earlier
+ * claim to keep, so an unknown id is simply not found.
+ */
+async function collectUnreadableRows(
+  installId: string,
+  problems: NormalizeResult["problems"],
+  unreadable: Map<string, Set<Origin>>,
+): Promise<void> {
+  const ids = new Set(
+    problems.flatMap(({ providerKey, externalIds }) =>
+      (externalIds ?? []).map((externalId) => `${getProvider(providerKey)?.origin}\0${externalId}`),
+    ),
+  );
+  if (ids.size === 0) return;
+  for (const { origin, externalId, productSetId } of (await ingestRepo.getIdentityContext(installId)).identities) {
+    if (!ids.has(`${origin}\0${externalId}`)) continue;
+    unreadable.set(productSetId, (unreadable.get(productSetId) ?? new Set()).add(origin));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,6 +1377,8 @@ async function gateGroup(params: {
   now: Date;
   expectedDates: CandidateDate[];
   reads: Map<Origin, OriginReads>;
+  /** Origins that were read, but not this product's row (see collectUnreadableRows). */
+  unreadable?: ReadonlySet<Origin>;
   openItems: Map<string, OpenReviewItem[]>;
 }): Promise<ApplyItem> {
   const { group, now, expectedDates, reads } = params;
@@ -1358,6 +1411,7 @@ async function gateGroup(params: {
       url: entry.url ?? "",
     })),
     reads,
+    unreadable: params.unreadable,
     showing: before?.date ?? null,
     now,
   });

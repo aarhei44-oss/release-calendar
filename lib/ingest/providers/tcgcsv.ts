@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { encodeValidators, fetchConditional, type Validators } from "../fetch";
 import { decodePayloadBody } from "../normalize";
-import type { Candidate, RawPayloadRecord } from "../types";
+import type { Candidate, PartProblem, RawPayloadRecord } from "../types";
 import {
+  failedPartSchema,
   failedPayload,
+  fetchParts,
   isRecentEnough,
   notModifiedPayload,
   okPayload,
@@ -124,17 +126,21 @@ const groupSchema = z.object({
   categoryId: z.number().int().optional(),
 });
 
+type Group = z.infer<typeof groupSchema>;
+
+/** Rows are checked one by one, so a bad one costs only itself. */
 const categoryResponseSchema = z.object({
   success: z.boolean().optional(),
-  results: z.array(groupSchema),
+  results: z.array(z.unknown()),
 });
 
 /**
  * What this provider stores: one entry per category, keyed by category id as a
  * string. Storing the per-category responses as one payload keeps a run's evidence in
- * a single replayable blob, at the cost described in `fetch` below.
+ * a single replayable blob, at the cost described in `fetch` below. A category
+ * that couldn't be fetched is stored as its error.
  */
-const storedPayloadSchema = z.record(z.string(), categoryResponseSchema);
+const storedPayloadSchema = z.record(z.string(), z.unknown());
 
 export function groupsUrl(categoryId: number): string {
   return `${BASE_URL}/${categoryId}/groups`;
@@ -152,21 +158,23 @@ export function groupsUrl(categoryId: number): string {
  * whole of Normalize, Identity, Gate and Apply is skipped. It does not save
  * bandwidth. tcgcsv refreshes around 20:00 UTC daily, so most runs will see a
  * change anyway.
+ *
+ * A category that fails costs only its own game (see fetchParts): the rest are
+ * stored and read, and that game's earlier claims stand.
  */
 async function fetchTcgcsv(ctx: FetchContext): Promise<RawPayloadRecord> {
   try {
-    const stored: Record<string, unknown> = {};
     let latestValidators: Validators = {};
 
-    for (const { categoryId } of TCGCSV_CATEGORIES) {
+    const stored = await fetchParts(TCGCSV_CATEGORIES, ({ categoryId }) => String(categoryId), async ({ categoryId }) => {
       // No validators sent: see the note above -- a 304 would be unusable.
       const result = await fetchConditional({ url: groupsUrl(categoryId), fetch: ctx.fetch, signal: ctx.signal });
       if (result.kind === "not-modified") {
         throw new Error(`unexpected 304 for category ${categoryId} on an unconditional request`);
       }
-      stored[String(categoryId)] = JSON.parse(result.body);
       latestValidators = result.validators;
-    }
+      return JSON.parse(result.body) as unknown;
+    });
 
     const payload = okPayload({
       scanRunId: ctx.scanRunId,
@@ -192,7 +200,64 @@ async function fetchTcgcsv(ctx: FetchContext): Promise<RawPayloadRecord> {
   }
 }
 
-function parseTcgcsv(payload: RawPayloadRecord): Candidate[] {
+/** The TCGplayer id of a row that couldn't be read, if it still has one. */
+function groupIdOf(row: unknown): string | null {
+  const id = row && typeof row === "object" ? (row as Record<string, unknown>).groupId : null;
+  return typeof id === "number" || typeof id === "string" ? String(id) : null;
+}
+
+/** A group's publishedOn as sent, or null when it has none. */
+function publishedOnOf(group: Group): string | null {
+  return group.publishedOn?.trim() || null;
+}
+
+/**
+ * One category's groups, and what was wrong with the rest. Rows whose date is
+ * present but unreadable count as wrong: silently downgrading one to TBD would
+ * quietly blank a real date.
+ */
+function readCategory(categoryId: number, game: string, stored: unknown): { groups: Group[]; problem: (PartProblem & { path: string }) | null } {
+  const part = `category ${categoryId} (${game})`;
+  const failed = failedPartSchema.safeParse(stored);
+  if (failed.success) return { groups: [], problem: { part, path: String(categoryId), message: failed.data.error } };
+
+  const category = categoryResponseSchema.safeParse(stored);
+  if (!category.success) {
+    const issue = category.error.issues[0];
+    return { groups: [], problem: { part, path: [categoryId, ...issue.path].map(String).join("."), message: issue.message } };
+  }
+
+  const groups: Group[] = [];
+  const bad: { path: string; message: string; id: string | null }[] = [];
+  for (const [index, row] of category.data.results.entries()) {
+    const group = groupSchema.safeParse(row);
+    if (!group.success) {
+      const issue = group.error.issues[0];
+      const path = [categoryId, "results", index, ...issue.path].map(String).join(".");
+      bad.push({ path, message: issue.message, id: groupIdOf(row) });
+      continue;
+    }
+    const raw = publishedOnOf(group.data);
+    if (raw && !raw.endsWith("Z") && !parseIsoDateUtc(raw)) {
+      const path = `${categoryId}.results.${group.data.groupId}.publishedOn`;
+      bad.push({ path, message: `unparseable date "${raw}"`, id: String(group.data.groupId) });
+      continue;
+    }
+    groups.push(group.data);
+  }
+  if (bad.length === 0) return { groups, problem: null };
+  return {
+    groups,
+    problem: {
+      part: `rows of ${part}`,
+      path: bad[0].path,
+      message: `${bad.length} of ${category.data.results.length} rows can't be read, the first at ${bad[0].path}: ${bad[0].message}`,
+      externalIds: bad.flatMap(({ id }) => (id ? [id] : [])),
+    },
+  };
+}
+
+function parseTcgcsv(payload: RawPayloadRecord, report?: (problem: PartProblem) => void): Candidate[] {
   const decoded = storedPayloadSchema.safeParse(decodePayloadBody(payload));
   if (!decoded.success) {
     const issue = decoded.error.issues[0];
@@ -200,29 +265,31 @@ function parseTcgcsv(payload: RawPayloadRecord): Candidate[] {
   }
 
   const candidates: Candidate[] = [];
+  const problems: (PartProblem & { path: string })[] = [];
 
   for (const { categoryId, game } of TCGCSV_CATEGORIES) {
-    const category = decoded.data[String(categoryId)];
-    // A category missing from the payload is not an error: a partially
-    // successful fetch, or a replay of a payload captured before a game was
-    // added, both look like this and both should yield what they do have.
-    if (!category) continue;
+    const stored = decoded.data[String(categoryId)];
+    // A category missing from the payload is not an error: a replay of a payload
+    // captured before a game was added looks like this.
+    if (stored === undefined) continue;
+    const { groups, problem } = readCategory(categoryId, game, stored);
+    if (problem) problems.push(problem);
 
     // Non-supplemental groups by name, so an Art Series group can borrow its
     // parent's date. Built per category: names only mean anything within a game.
     const datesByName = new Map<string, string>();
     if (game === "magic-the-gathering") {
-      for (const candidate of category.results) {
-        const published = candidate.publishedOn?.trim();
+      for (const candidate of groups) {
+        const published = publishedOnOf(candidate);
         if (candidate.isSupplemental || !published || published.endsWith("Z")) continue;
         datesByName.set(candidate.name.trim().toLowerCase(), published);
       }
     }
 
-    for (const group of category.results) {
+    for (const group of groups) {
       const artSeriesParent =
         game === "magic-the-gathering" ? ART_SERIES_NAME.exec(group.name.trim())?.[1]?.trim().toLowerCase() : undefined;
-      const raw = (artSeriesParent ? datesByName.get(artSeriesParent) : undefined) ?? group.publishedOn?.trim();
+      const raw = (artSeriesParent ? datesByName.get(artSeriesParent) : undefined) ?? publishedOnOf(group);
       // tcgcsv's genuine publishedOn is the naive local-form datetime described
       // above -- no zone suffix. For groups it has no curated release date for
       // (evergreen promo/box-set pools like "FNM Promos" or "Arena Promos",
@@ -260,16 +327,6 @@ function parseTcgcsv(payload: RawPayloadRecord): Candidate[] {
       // candidate the next run, so nothing is permanently excluded.
       if (isCrawlTimestamp) continue;
       const parsed = raw ? parseIsoDateUtc(raw) : null;
-      // A publishedOn that is present but unreadable is drift worth failing on:
-      // silently downgrading it to TBD would quietly blank real dates.
-      if (raw && !parsed) {
-        throw parseErrorFor(
-          PROVIDER_KEY,
-          `${categoryId}.results.${group.groupId}.publishedOn`,
-          `unparseable date "${raw}"`,
-        );
-      }
-
       const date: Candidate["date"] = parsed ? { kind: "EXACT", date: parsed } : { kind: "TBD" };
       if (!isRecentEnough(date, payload.fetchedAt)) continue;
 
@@ -308,6 +365,11 @@ function parseTcgcsv(payload: RawPayloadRecord): Candidate[] {
     }
   }
 
+  // With nothing readable left this is not a partial failure but a whole one.
+  if (candidates.length === 0 && problems.length > 0) {
+    throw parseErrorFor(PROVIDER_KEY, problems[0].path, problems[0].message);
+  }
+  for (const { part, message, externalIds } of problems) report?.({ part, message, externalIds });
   return candidates;
 }
 
@@ -316,7 +378,7 @@ export const tcgcsvProvider: Provider = {
   origin: "tcgplayer",
   tier: "RETAILER",
   games: TCGCSV_CATEGORIES.map((entry) => entry.game),
-  parserVersion: 1,
+  parserVersion: 2,
   fetch: fetchTcgcsv,
   parse: parseTcgcsv,
 };

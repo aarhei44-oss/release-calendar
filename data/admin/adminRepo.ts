@@ -2,6 +2,7 @@ import { prisma } from "@/lib/prisma";
 import type { UserRole } from "@/app/generated/prisma/client";
 import { JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS, startIngest, type IngestTotals } from "@/lib/ingest/orchestrate";
 import { runMonthlyCleanup, type CleanupOutcome } from "@/lib/ingest/cleanup";
+import * as coverageRepo from "@/data/ingest/coverageRepo";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { evaluateFreshness, PROVIDER_STALE_AFTER_HOURS, runProviderFreshnessAlarmPass } from "@/lib/ingest/freshness";
 import { replayRun, retryRun } from "@/lib/ingest/replay";
@@ -367,6 +368,12 @@ export async function listProviderHealth(now: Date = new Date()): Promise<Provid
       alarm: alarm ? { openedAt: alarm.openedAt, notifiedAt: alarm.notifiedAt } : null,
     };
   });
+}
+
+/** The open gaps for the System tab, oldest first (lib/ingest/coverage.ts). */
+export async function listCoverageGaps() {
+  const gaps = await coverageRepo.listOpenGaps();
+  return gaps.map(({ id, check, summary, openedAt }) => ({ id, check, summary, openedAt }));
 }
 
 /**

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { fetchConditional } from "../fetch";
 import { isPlaceholderName } from "../identity";
 import { decodePayloadBody } from "../normalize";
-import type { Candidate, CandidateDate, RawPayloadRecord } from "../types";
+import type { Candidate, CandidateDate, PartProblem, RawPayloadRecord } from "../types";
 import {
   failedPayload,
   isRecentEnough,
@@ -429,9 +429,15 @@ function decodeWizardsWpnPayload(payload: RawPayloadRecord): { index: string; pa
  * dates-page link means the news list was redesigned out from under the selector
  * (there is always at least one set in the pipeline). And a run that fetched
  * dates pages but found a key-dates table on none of them means the table was
- * restyled -- every real dates page has one, so "none" is never news.
+ * restyled -- every real dates page has one, so "none" is never news. One page
+ * without a table among good ones is reported, and the rest are read.
+ *
+ * The first also happens for a night at a time without any redesign: the site
+ * sometimes serves its news page with an empty article list (six nights from
+ * October to December 2026). Those nights change nothing, because every claim
+ * already read stands, and only a run of them alerts anyone.
  */
-function parseWizardsWpn(payload: RawPayloadRecord): Candidate[] {
+function parseWizardsWpn(payload: RawPayloadRecord, report?: (problem: PartProblem) => void): Candidate[] {
   const { index, pages } = decodeWizardsWpnPayload(payload);
 
   if (discoverDatesSlugs(index).length === 0) {
@@ -444,6 +450,7 @@ function parseWizardsWpn(payload: RawPayloadRecord): Candidate[] {
   for (const slug of slugs) {
     const result = parsePage({ slug, html: pages[slug], fetchedAt: payload.fetchedAt });
     if (result.hasKeyDates) withTable += 1;
+    else report?.({ part: `page ${slug}`, message: "it has no key-dates table", externalIds: [slug] });
     candidates.push(...result.candidates);
   }
 
@@ -459,7 +466,7 @@ export const wizardsWpnProvider: Provider = {
   origin: ORIGIN,
   tier: "OFFICIAL",
   games: [GAME],
-  parserVersion: 1,
+  parserVersion: 2,
   fetch: fetchWizardsWpn,
   parse: parseWizardsWpn,
 };
