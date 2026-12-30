@@ -320,6 +320,9 @@ beforeEach(async () => {
 afterAll(async () => {
   for (const provider of Object.values(providers)) unregisterProvider(provider.key);
   await prisma.deletedRelease.deleteMany();
+  // Its nights run past today. Left behind, they would stay the "latest run" for
+  // every test file after this one.
+  await prisma.scanRun.deleteMany({ where: { scopeId: installId } });
   await prisma.tcgProfileInstall.update({ where: { id: installId }, data: { enabled: false } });
   await prisma.$disconnect();
 });
