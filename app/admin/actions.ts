@@ -153,10 +153,10 @@ export async function triggerRescan(installId: string) {
   });
 }
 
-export async function triggerRetentionCleanup() {
-  return withActionLogging("admin.triggerRetentionCleanup", async () => {
+export async function triggerCleanup() {
+  return withActionLogging("admin.triggerCleanup", async () => {
     await requireAdmin();
-    return adminRepo.triggerRetentionCleanup();
+    return adminRepo.triggerCleanup();
   });
 }
 

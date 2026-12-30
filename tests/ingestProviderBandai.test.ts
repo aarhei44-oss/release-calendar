@@ -4,7 +4,7 @@ import { GUNDAM_PAGES, bandaiGundamProvider } from "@/lib/ingest/providers/banda
 import { ONE_PIECE_PAGES, bandaiOnePieceProvider } from "@/lib/ingest/providers/bandaiOnePiece";
 import { bandaiUnionArenaProvider } from "@/lib/ingest/providers/bandaiUnionArena";
 import { ParseError } from "@/lib/ingest/normalize";
-import { FORWARD_WINDOW_DAYS } from "@/lib/ingest/providers/shared";
+import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { ORIGINS, originsAreIndependent, type Candidate } from "@/lib/ingest/types";
 import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
 
@@ -30,6 +30,8 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  */
 
 const FETCHED_AT = new Date("2026-09-04T20:00:00.000Z");
+/** The same pages read a few days earlier, when July releases were still recent enough to ingest. */
+const IN_AUGUST = new Date("2026-08-31T20:00:00.000Z");
 const ONE_PIECE_FIXTURE = loadFixture<Record<string, string>>("bandaiOnePiece.pages.json");
 const GUNDAM_FIXTURE = loadFixture<Record<string, string>>("bandaiGundam.pages.json");
 // world.digimoncard.com/products/, trimmed to ten of its <article> rows (boosters,
@@ -163,15 +165,15 @@ describe("bandai-onepiece provider: field mapping", () => {
     // shared code these names would never match -- Bandai writes
     // "BOOSTER PACK -THE WORLD’S STRONGEST WARRIORS-" for what TCGplayer calls
     // "The World's Strongest Warriors".
-    const codes = new Set(parseOnePiece().map((candidate) => candidate.code));
+    const codes = new Set(parseOnePiece(ONE_PIECE_FIXTURE, IN_AUGUST).map((candidate) => candidate.code));
     for (const code of ["OP-17", "SD-01", "ST-36", "EB-05"]) {
       expect(codes, `${code} should be on the page`).toContain(code);
     }
   });
 
-  it("applies the forward window, so an old page of the index costs nothing downstream", () => {
+  it("applies the intake cutoff, so an old page of the index costs nothing downstream", () => {
     const dates = parseOnePiece().map((candidate) => candidate.date);
-    const cutoff = FETCHED_AT.getTime() - FORWARD_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    const cutoff = cleanupCutoff(FETCHED_AT).getTime();
     for (const date of dates) {
       const anchor = date.kind === "EXACT" ? date.date : date.kind === "TBD" ? null : date.start;
       if (anchor) expect(anchor.getTime()).toBeGreaterThanOrEqual(cutoff);
@@ -237,7 +239,7 @@ describe("bandai-gundam provider: field mapping", () => {
     // The product grids write titles across <br> and print "September 25,2026"
     // where the carousels print "September 25, 2026". Exercised on a fragment
     // in the page's own shape because every grid row in the recording is
-    // outside the ninety-day window.
+    // before the intake cutoff.
     const fragment = `<div class="detailBox"><a href="pc09a.html"></a><div class="txtBox">
       <div class="date">October 30,2026</div>
       <h3 class="title">Premium Card Collection <br>GUNDAM ASSEMBLE Set <br><span>-Mobile Suit Gundam- [PC09A]</span></h3>
@@ -253,11 +255,12 @@ describe("bandai-gundam provider: field mapping", () => {
     expect(new Set(slugs).size).toBe(slugs.length);
   });
 
-  it("applies the forward window", () => {
-    // GD05 "Freedom Ascension" shipped 2026-07-24, inside the window; the
-    // February 2026 GUNDAM ASSEMBLE sets are outside it.
-    expect(byName(parseGundam(), "Freedom Ascension")).toBeDefined();
-    expect(byName(parseGundam(), "GUNDAM ASSEMBLE")).toBeUndefined();
+  it("applies the intake cutoff", () => {
+    // GD05 "Freedom Ascension" shipped 2026-07-24: recent in August, too old
+    // from 1 September. The February 2026 GUNDAM ASSEMBLE sets are out either way.
+    expect(byName(parseGundam(GUNDAM_FIXTURE, IN_AUGUST), "Freedom Ascension")).toBeDefined();
+    expect(byName(parseGundam(), "Freedom Ascension")).toBeUndefined();
+    expect(byName(parseGundam(GUNDAM_FIXTURE, IN_AUGUST), "GUNDAM ASSEMBLE")).toBeUndefined();
   });
 
   it("namespaces its external ids by game, since one origin covers two", () => {
@@ -314,9 +317,9 @@ describe("bandai-unionarena provider: field mapping", () => {
     expect(byName(parseUnionArena(), "Already Out")).toBeUndefined();
   });
 
-  it("applies the forward window", () => {
-    // "Ancient History" is dated May 1, 2026 -- more than 90 days before the
-    // fixture's fetchedAt of September 5, 2026.
+  it("applies the intake cutoff", () => {
+    // "Ancient History" is dated May 1, 2026 -- before August 1, the cutoff
+    // for the fixture's fetchedAt of September 5, 2026.
     expect(byName(parseUnionArena(), "Ancient History")).toBeUndefined();
   });
 
@@ -372,7 +375,7 @@ describe("bandai-digimon provider: field mapping", () => {
   });
 
   it("reads starter decks, whose links are root-relative", () => {
-    // ST-24 shipped 2026-05-15, which is outside the forward window of the
+    // ST-24 shipped 2026-05-15, which is before the cutoff for the
     // 2026-09-19 capture, so the same bytes are read as of a scan run that week.
     const deck = parseDigimon(DIGIMON_FIXTURE, new Date("2026-05-10T12:00:00Z")).find(
       (candidate) => candidate.code === "ST-24",
@@ -393,8 +396,8 @@ describe("bandai-digimon provider: field mapping", () => {
     }
   });
 
-  it("drops products that shipped before the forward window", () => {
-    // BT-25 released 2026-05-22, more than 90 days before the capture.
+  it("drops products that shipped before the cutoff", () => {
+    // BT-25 released 2026-05-22, before the capture's cutoff of August 1.
     expect(parseDigimon().some((candidate) => candidate.code === "BT-25")).toBe(false);
   });
 

@@ -26,7 +26,7 @@ export function loadFixture<T = unknown>(name: string): T {
  * time.
  *
  * `fetchedAt` is load-bearing, not decoration. It is the reference point the
- * forward-window filter measures against, so a test that changes it is testing
+ * intake cutoff is measured from, so a test that changes it is testing
  * the filter, and a run replayed years later still filters as it did on the
  * day it was captured.
  */

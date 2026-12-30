@@ -458,12 +458,12 @@ model RawPayload {
   /// even from a provider that sends no ETag.
   contentHash String
   /// gzipped JSON (node:zlib). Bodies are large and highly compressible, and
-  /// this table is the one that grows without bound.
+  /// this is by far the biggest table.
   body        Bytes
   fetchedAt   DateTime
 
   @@unique([scanRunId, providerKey])
-  // Retention scans this by age (30-day cleanup), never by run.
+  // The monthly cleanup scans this by age (30 days), never by run.
   @@index([fetchedAt])
 }
 
@@ -550,6 +550,50 @@ model ProviderRead {
 
   @@unique([providerKey, tcgProfileInstallId])
   @@index([tcgProfileInstallId])
+}
+
+enum CleanupStatus {
+  /// Counted, deletion not finished. A row left like this belongs to a run that died, and nothing was deleted.
+  STARTED
+  SUCCEEDED
+  /// It would have deleted an upcoming event, so it deleted nothing.
+  REFUSED
+  FAILED
+}
+
+/// One monthly cleanup (lib/ingest/cleanup.ts). Written with its counts before
+/// anything is deleted. A SUCCEEDED row for a cutoff is what tells later runs
+/// that the month is done; anything else is tried again by the next run.
+model CleanupRun {
+  id         String        @id @default(cuid())
+  /// Releases that ended before this were deleted.
+  cutoff     DateTime
+  status     CleanupStatus
+  counts     Json?
+  /// Why it was refused or failed.
+  note       String?
+  startedAt  DateTime
+  finishedAt DateTime?
+  /// When admins were told how it went. Cleared when the outcome changes.
+  notifiedAt DateTime?
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  @@index([cutoff])
+}
+
+/// A source's id for a release the monthly cleanup deleted for its age. The
+/// cutoff keeps out sources that still give the old date; this keeps out those
+/// that give none, whose listing would otherwise look like a new release.
+model DeletedRelease {
+  id         String           @id @default(cuid())
+  origin     String
+  externalId String
+  type       ReleaseEventType
+  region     Region
+  deletedAt  DateTime
+
+  @@unique([origin, externalId, type, region])
 }
 
 /// Last-seen ETag per provider, so a conditional GET survives across runs.

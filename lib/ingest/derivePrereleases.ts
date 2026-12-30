@@ -1,6 +1,7 @@
 import type { Region, ReleaseStatus } from "@/app/generated/prisma/client";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { logEvent } from "@/lib/logger";
+import { isRecentEnough } from "./cutoff";
 import { GATE_THRESHOLDS } from "./gate";
 import { prereleaseOccurrencesFor, prereleaseScheduleFor } from "./prerelease";
 import { datesAgreeWithin, isPastDate, type CandidateDate } from "./types";
@@ -118,6 +119,7 @@ export async function derivePrereleaseEvents(
     sourcedByScope.set(key, dates);
   }
 
+  const existingKeys = new Set(existing.map((row) => rowKey(row.derivedFromEventId, row.derivedSlot ?? "")));
   const desired = new Map<string, DesiredRow>();
   for (const anchor of anchors) {
     if (!QUALIFYING_ANCHOR_STATUSES.has(anchor.status)) continue;
@@ -137,6 +139,11 @@ export async function derivePrereleaseEvents(
       if (alreadySourced) continue;
 
       const key = rowKey(anchor.id, occurrence.slotKey);
+      // A release early in a month outlives its prerelease by one cleanup, and
+      // must not bring it back. A row still here is left for the cleanup, not
+      // retracted: hiding it would be neither kept nor deleted.
+      if (!isRecentEnough(occurrence.date, now) && !existingKeys.has(key)) continue;
+
       desired.set(key, {
         key,
         productSetId: anchor.productSetId,

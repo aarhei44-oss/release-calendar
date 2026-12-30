@@ -35,7 +35,7 @@ export default function PrivacyPolicyPage() {
     <div className="mx-auto flex max-w-3xl flex-col gap-10 px-4 py-16">
       <header className="flex flex-col gap-2">
         <h1 className="text-3xl font-bold">Privacy Policy</h1>
-        <p className="text-sm text-gray-500 dark:text-gray-500">Last updated: December 29, 2026</p>
+        <p className="text-sm text-gray-500 dark:text-gray-500">Last updated: December 30, 2026</p>
       </header>
 
       <Section title="Overview">
@@ -177,6 +177,11 @@ export default function PrivacyPolicyPage() {
           alert settings or Premium subscription, which are cleared when you delete). Copies of your data in our
           backups are not erased at the same moment: they are removed as our regular backup rotation replaces
           them, within 30 days after your account is erased. If you need your data erased sooner, email us.
+        </p>
+        <p>
+          Releases are removed from the calendar for good one to two months after their date, or, if they never had
+          one, some time after our sources stop listing them. Your comments, notes, follows, reactions, and
+          dismissals on a release are permanently deleted with it, even while your account is active.
         </p>
         <p>
           One exception: if we ban an account for violating our Terms, we keep the (inactive) account record,

@@ -8,7 +8,7 @@ import {
   type PageYield,
   type PublisherPageSpec,
 } from "./publisherHtml";
-import { isWithinForwardWindow, parseCandidateDateText } from "./shared";
+import { isRecentEnough, parseCandidateDateText } from "./shared";
 import type { FetchContext, Provider } from "./types";
 
 /**
@@ -113,14 +113,14 @@ function parseDigimon(payload: RawPayloadRecord): Candidate[] {
       };
 
       const date = parseCandidateDateText(releaseText);
-      if (date.kind !== "TBD" && isWithinForwardWindow(date, payload.fetchedAt)) {
+      if (date.kind !== "TBD" && isRecentEnough(date, payload.fetchedAt)) {
         candidates.push({ ...base, externalIds: { ...base.externalIds }, date, type: "SHELF" });
       }
 
       // Unlike the street date, a dateless prerelease is not worth an event.
       if (prereleaseText) {
         const prerelease = parseCandidateDateText(prereleaseText);
-        if (prerelease.kind !== "TBD" && isWithinForwardWindow(prerelease, payload.fetchedAt)) {
+        if (prerelease.kind !== "TBD" && isRecentEnough(prerelease, payload.fetchedAt)) {
           candidates.push({ ...base, externalIds: { ...base.externalIds }, date: prerelease, type: "PRERELEASE" });
         }
       }

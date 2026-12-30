@@ -10,7 +10,7 @@ import type { Candidate, RunDiffChange } from "@/lib/ingest/types";
  * The release lifecycle inside the whole pipeline, on the hazard that motivated
  * the gate's "stay RELEASED" rule.
  *
- * Providers keep listing a product for 90 days after it ships. If the gate
+ * Providers keep listing a product for weeks after it ships. If the gate
  * re-scored such an event CONFIRMED on every run, the lifecycle pass would flip
  * it back to RELEASED each night, every run's diff would carry a status change,
  * and followers would be mailed a "status changed" alert nightly. These tests run

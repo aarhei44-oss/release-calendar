@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { BULBAPEDIA_PAGES, bulbapediaProvider } from "@/lib/ingest/providers/bulbapedia";
 import { ParseError } from "@/lib/ingest/normalize";
-import { FORWARD_WINDOW_DAYS } from "@/lib/ingest/providers/shared";
+import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { ORIGINS, originsAreIndependent } from "@/lib/ingest/types";
 import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
 
@@ -14,7 +14,7 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  *                     plus decoys);
  *   bp-jp-expansions  "List of Japanese Pokémon Trading Card Game expansions",
  *                     reduced to the 17 era tables that carry a row dated 2022
- *                     or later -- enough recent history for the forward-window
+ *                     or later -- enough recent history for the intake-cutoff
  *                     filter to have something to reject, without carrying the
  *                     other 1996-2021 tables' 300KB into the repository.
  *
@@ -24,6 +24,8 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  * of the event key.
  */
 const FETCHED_AT = new Date("2026-09-04T21:00:00Z");
+/** The same pages read a few days earlier, when July releases were still recent enough to ingest. */
+const IN_AUGUST = new Date("2026-08-31T20:00:00.000Z");
 const FIXTURE = loadFixture("bulbapedia.pages.json");
 
 function parse(value: unknown = FIXTURE, fetchedAt = FETCHED_AT) {
@@ -83,7 +85,7 @@ describe("bulbapedia provider: the Japanese expansion list", () => {
     // Emeralda" and names its English equivalent in its own column. The English
     // name is what the candidate carries: it is what the rest of the catalogue
     // calls the product, and what a reader of an English calendar can act on.
-    const jp = parse().find((candidate) => candidate.region === "JP" && candidate.name === "Delta Reign");
+    const jp = parse(FIXTURE, IN_AUGUST).find((candidate) => candidate.region === "JP" && candidate.name === "Delta Reign");
     expect(jp).toMatchObject({
       origin: "bulbapedia",
       game: "pokemon-tcg",
@@ -101,7 +103,7 @@ describe("bulbapedia provider: the Japanese expansion list", () => {
     // list has no code column). The article path is a fact the wiki publishes
     // about its own catalogue, so it resolves at identity.ts's id tier.
     const global = parse().find((candidate) => candidate.code === "DLR");
-    const jp = parse().find((candidate) => candidate.region === "JP" && candidate.name === "Delta Reign");
+    const jp = parse(FIXTURE, IN_AUGUST).find((candidate) => candidate.region === "JP" && candidate.name === "Delta Reign");
     expect(global?.externalIds["bulbapedia-article"]).toBe("Delta_Reign_(TCG)");
     expect(jp?.externalIds["bulbapedia-article"]).toBe("Delta_Reign_(TCG)");
     expect(jp?.externalIds.bulbapedia).not.toBe(global?.externalIds.bulbapedia);
@@ -131,9 +133,9 @@ describe("bulbapedia provider: the Japanese expansion list", () => {
   });
 });
 
-describe("bulbapedia provider: the forward window", () => {
+describe("bulbapedia provider: the intake cutoff", () => {
   it("drops thirty years of expansion history", () => {
-    const cutoff = FETCHED_AT.getTime() - FORWARD_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    const cutoff = cleanupCutoff(FETCHED_AT).getTime();
     const candidates = parse();
     // The article lists every English expansion since 1999 -- some 170 rows.
     expect(candidates.length).toBeLessThan(20);

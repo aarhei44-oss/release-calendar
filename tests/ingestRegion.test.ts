@@ -29,7 +29,8 @@ import type { Candidate, ClaimRecord, ResolvedCandidate } from "@/lib/ingest/typ
  */
 
 const GAME_SLUG = `ingest-region-test-${crypto.randomUUID()}`;
-const NOW = new Date("2026-09-04T20:00:00.000Z");
+// In August, while the July date below is still recent enough to ingest.
+const NOW = new Date("2026-08-31T20:00:00.000Z");
 
 let installId: string;
 

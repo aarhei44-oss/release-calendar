@@ -249,11 +249,11 @@ describe("wizards-wpn provider: unusual key-dates tables", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Forward window
+// The intake cutoff
 // ---------------------------------------------------------------------------
 
-describe("wizards-wpn provider: forward window", () => {
-  it("drops a set whose dates are more than 90 days behind the fetch", () => {
+describe("wizards-wpn provider: the intake cutoff", () => {
+  it("drops a set whose dates ended before the cutoff", () => {
     // On 2027-03-01 Reality Fracture (Oct 2) and Star Trek (Nov 13) have long
     // shipped; Darkhold Destiny (Apr 9) is still ahead.
     const names = new Set(parse(FIXTURE, new Date("2027-03-01T00:00:00Z")).map((c) => c.name));

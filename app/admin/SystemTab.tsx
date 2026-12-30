@@ -4,7 +4,7 @@ import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import {
   triggerRescan,
-  triggerRetentionCleanup,
+  triggerCleanup,
   replayIngestRun,
   retryIngestRun,
   triggerFreshnessCheck,
@@ -187,14 +187,19 @@ export function SystemTab({
           type="button"
           disabled={isPending}
           onClick={() =>
-            run("Retention cleanup", async () => {
-              const result = await triggerRetentionCleanup();
-              return `Retention cleanup complete: ${result.eventsDeleted} event(s) deleted, ${result.productSetsPurged} product set(s) purged.`;
+            run("Cleanup", async () => {
+              const result = await triggerCleanup();
+              if (result.status === "BUSY") return "Cleanup not started: an ingest run is in progress.";
+              if (result.status === "SUCCEEDED") {
+                const { datedEvents, undatedEvents, productSets } = result.counts;
+                return `Cleanup complete: ${datedEvents + undatedEvents} event(s) and ${productSets} product set(s) deleted.`;
+              }
+              return `Cleanup deleted nothing: ${"note" in result ? result.note : "already done"}.`;
             })
           }
           className="rounded-md border border-gray-300 px-3 py-1 text-sm hover:bg-gray-100 disabled:opacity-50"
         >
-          Trigger retention cleanup (deletes events 30+ days old)
+          Run the monthly cleanup now (deletes events from before last month)
         </button>
         <button
           type="button"

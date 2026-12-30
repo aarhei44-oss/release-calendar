@@ -7,6 +7,8 @@ vi.mock("next-auth", async (importOriginal) => {
 
 import { getServerSession } from "next-auth";
 import { prisma } from "@/lib/prisma";
+import { acquireJobLock, releaseJobLock } from "@/data/ingest/ingestRepo";
+import { JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS } from "@/lib/ingest/orchestrate";
 import {
   listPackagesWithInstalls,
   toggleInstallEnabled,
@@ -20,7 +22,7 @@ import {
   unbanUser,
   listScanRuns,
   triggerRescan,
-  triggerRetentionCleanup,
+  triggerCleanup,
   listIngestRunHealth,
   listProviderHealth,
   replayIngestRun,
@@ -87,7 +89,7 @@ describe("admin Server Actions -- authorization", () => {
     ["unbanUser", () => unbanUser(plainUser.id)],
     ["listScanRuns", () => listScanRuns()],
     ["triggerRescan", () => triggerRescan(installId)],
-    ["triggerRetentionCleanup", () => triggerRetentionCleanup()],
+    ["triggerCleanup", () => triggerCleanup()],
     ["listIngestRunHealth", () => listIngestRunHealth()],
     ["listProviderHealth", () => listProviderHealth()],
     ["replayIngestRun", () => replayIngestRun("no-such-run")],
@@ -183,12 +185,19 @@ describe("triggerRescan (System tab)", () => {
   });
 });
 
-describe("triggerRetentionCleanup (System tab)", () => {
-  it("lets an admin run a retention cleanup pass", async () => {
+describe("triggerCleanup (System tab)", () => {
+  it("lets an admin run the monthly cleanup, even in a month that is already done", async () => {
+    for (let i = 0; i < 2; i++) {
+      mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
+      expect(await triggerCleanup()).toMatchObject({ status: "SUCCEEDED" });
+    }
+  });
+
+  it("doesn't run it while an ingest run holds the lock", async () => {
+    const lock = await acquireJobLock(JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS);
     mockGetServerSession.mockResolvedValueOnce(sessionFor(adminUser));
-    const result = await triggerRetentionCleanup();
-    expect(result.eventsDeleted).toBeGreaterThanOrEqual(0);
-    expect(result.productSetsPurged).toBeGreaterThanOrEqual(0);
+    expect(await triggerCleanup()).toEqual({ status: "BUSY" });
+    await releaseJobLock(JOB_NAME, LOCK_SCOPE_KEY, lock!.ownerId);
   });
 });
 

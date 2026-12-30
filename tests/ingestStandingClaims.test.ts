@@ -253,11 +253,12 @@ describe("big moves across runs", () => {
 describe("what existing data is corrected to", () => {
   it("undoes a wrong cancellation from a standing claim, or down to RUMORED, telling nobody it shipped", async () => {
     const [supported, unsupported, past] = [product("Supported"), product("Unsupported"), product("Shipped")];
-    await runNight({ official: [row(supported), row(unsupported), row(past, "2026-05-30")] });
+    const lastWeek = new Date(START + (night - 6) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    await runNight({ official: [row(supported), row(unsupported), row(past, lastWeek)] });
     for (const name of [supported, unsupported, past]) {
       await prisma.releaseEvent.update({ where: { id: (await eventOf(name)).id }, data: { status: "CANCELLED" } });
     }
-    const { releasedEvents } = await runNight({ official: [row(supported), row(past, "2026-05-30")] });
+    const { releasedEvents } = await runNight({ official: [row(supported), row(past, lastWeek)] });
     expect(await shown(supported)).toBe(`${DATE} CONFIRMED`);
     expect(await shown(unsupported)).toBe(`${DATE} RUMORED`);
     expect((await eventOf(past)).status).toBe("RELEASED");

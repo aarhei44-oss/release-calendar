@@ -5,7 +5,7 @@ import { decodePayloadBody } from "../normalize";
 import type { Candidate, RawPayloadRecord } from "../types";
 import {
   failedPayload,
-  isWithinForwardWindow,
+  isRecentEnough,
   notModifiedPayload,
   okPayload,
   parseCandidateDateText,
@@ -255,7 +255,7 @@ function parseBandaiUnionArena(payload: RawPayloadRecord): Candidate[] {
     if (!item.dateText) continue;
     const date = parseCandidateDateText(item.dateText);
     if (date.kind === "TBD") continue;
-    if (!isWithinForwardWindow(date, payload.fetchedAt)) continue;
+    if (!isRecentEnough(date, payload.fetchedAt)) continue;
 
     candidates.push({
       origin: ORIGIN,

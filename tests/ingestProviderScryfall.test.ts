@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ParseError } from "@/lib/ingest/normalize";
 import { scryfallProvider } from "@/lib/ingest/providers/scryfall";
-import { FORWARD_WINDOW_DAYS } from "@/lib/ingest/providers/shared";
+import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
 
 /**
@@ -100,9 +100,9 @@ describe("scryfall provider: filtering", () => {
   });
 });
 
-describe("scryfall provider: the forward window", () => {
+describe("scryfall provider: the intake cutoff", () => {
   it("drops sets released more than the window ago", () => {
-    const cutoff = FETCHED_AT.getTime() - FORWARD_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    const cutoff = cleanupCutoff(FETCHED_AT).getTime();
     const candidates = parse();
     expect(candidates.length).toBeGreaterThan(0);
     for (const candidate of candidates) {

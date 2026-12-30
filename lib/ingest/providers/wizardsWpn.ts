@@ -6,7 +6,7 @@ import { decodePayloadBody } from "../normalize";
 import type { Candidate, CandidateDate, RawPayloadRecord } from "../types";
 import {
   failedPayload,
-  isWithinForwardWindow,
+  isRecentEnough,
   notModifiedPayload,
   okPayload,
   parseErrorFor,
@@ -401,13 +401,13 @@ function parsePage(args: {
 
   if (release) {
     const date = candidateDate(release);
-    if (isWithinForwardWindow(date, fetchedAt)) {
+    if (isRecentEnough(date, fetchedAt)) {
       candidates.push({ ...base, externalIds: { [ORIGIN]: slug }, date, type: "SHELF" });
     }
   }
   if (prerelease) {
     const date = candidateDate(prerelease);
-    if (isWithinForwardWindow(date, fetchedAt)) {
+    if (isRecentEnough(date, fetchedAt)) {
       candidates.push({ ...base, externalIds: { [ORIGIN]: slug }, date, type: "PRERELEASE" });
     }
   }

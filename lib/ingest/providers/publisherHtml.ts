@@ -108,7 +108,7 @@ export function decodePublisherPayload(providerKey: string, payload: RawPayloadR
  * selectors. A page with rows but no dates has kept its layout and moved the
  * date somewhere else. Either is drift; neither is a legitimate empty result,
  * because a publisher's product index always has products on it and always says
- * when they ship. Zero *candidates* after the forward-window filter is a
+ * when they ship. Zero *candidates* after the cutoff is a
  * different thing entirely and is not an error -- that just means nothing on
  * the page is recent.
  */

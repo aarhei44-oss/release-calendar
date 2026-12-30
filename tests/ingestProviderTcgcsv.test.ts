@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ParseError } from "@/lib/ingest/normalize";
-import { FORWARD_WINDOW_DAYS } from "@/lib/ingest/providers/shared";
+import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { TCGCSV_CATEGORIES, tcgcsvProvider } from "@/lib/ingest/providers/tcgcsv";
 import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
 
@@ -9,7 +9,7 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  * `https://tcgcsv.com/tcgplayer/{categoryId}/groups` responses, captured on
  * 2026-09-04 (categoryId 81, Union Arena, on 2026-09-05) and trimmed to every
  * group published on or after 2026-01-01 plus the six most recent older ones
- * per category -- so both sides of the forward window are real rows rather
+ * per category -- so both sides of the intake cutoff are real rows rather
  * than hand-written ones. Categories 62 (Flesh and Blood) and 63 (Digimon) were
  * recorded later, on 2026-09-19, and trimmed the same way.
  *
@@ -116,10 +116,10 @@ describe("tcgcsv provider: pre-release card pools", () => {
   });
 });
 
-describe("tcgcsv provider: the forward window", () => {
+describe("tcgcsv provider: the intake cutoff", () => {
   it("drops groups published more than the window ago and keeps future ones", () => {
     const candidates = parse();
-    const cutoff = FETCHED_AT.getTime() - FORWARD_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    const cutoff = cleanupCutoff(FETCHED_AT).getTime();
 
     // TBD candidates always pass the window (including the fixture's real
     // crawl-timestamp-artifact rows, see the "crawl timestamp" describe block
@@ -146,7 +146,7 @@ describe("tcgcsv provider: the forward window", () => {
     for (const candidate of later) {
       if (candidate.date.kind !== "EXACT") continue;
       expect(candidate.date.date.getTime()).toBeGreaterThanOrEqual(
-        new Date("2027-09-04T00:00:00Z").getTime() - FORWARD_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+        cleanupCutoff(new Date("2027-09-04T00:00:00Z")).getTime(),
       );
     }
   });
@@ -288,7 +288,7 @@ describe("tcgcsv provider: release-event card pools are not products", () => {
         group(10, "UE20BT: That Time I Got Reincarnated as a Slime Release Event Cards", "UE20BT_RE", "2026-06-19T00:00:00"),
         group(11, "UE20BT: That Time I Got Reincarnated as a Slime", "UE20BT", "2026-06-26T00:00:00"),
       ]),
-      at,
+      new Date("2026-06-20T00:00:00Z"),
     );
     expect(candidates.map((c) => [c.code, c.date])).toEqual([
       ["UE20BT", { kind: "EXACT", date: new Date("2026-06-26T00:00:00Z") }],

@@ -206,7 +206,7 @@ describe("a Wikipedia-only prerelease date", () => {
         rows: [
           { id: setName, name: setName, date: SHELF_DATE, type: "SHELF" },
           // A mis-read cell: nowhere near the Friday before the street date.
-          { id: setName, name: setName, date: "2026-03-02T00:00:00.000Z", type: "PRERELEASE" },
+          { id: setName, name: setName, date: "2026-05-04T00:00:00.000Z", type: "PRERELEASE" },
         ],
       },
       { provider: retailer, rows: [{ id: setName, name: setName, date: SHELF_DATE, type: "SHELF" }] },

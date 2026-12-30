@@ -34,8 +34,12 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  * ones. Nothing here touches the network or the database.
  */
 
-/** The payloads were captured at this instant; the forward-window filter measures from it. */
-const FETCHED_AT = new Date("2026-09-04T20:00:00.000Z");
+/**
+ * The payloads were captured on 4 September. They are read as of a month
+ * earlier, because the intake cutoff moves on the 1st and would otherwise drop
+ * the June and July releases (such as the Japanese Delta Reign) this file is about.
+ */
+const FETCHED_AT = new Date("2026-07-31T20:00:00.000Z");
 
 /**
  * Ordered by provider key, exactly as ingestRepo.getRawPayloads returns them,
@@ -418,7 +422,7 @@ describe("real fixtures: region as part of the event key", () => {
     "one-piece-tcg": { GLOBAL: 13 },
     "pokemon-tcg": { GLOBAL: 5, JP: 2 },
     riftbound: { GLOBAL: 7 },
-    "yugioh-tcg": { GLOBAL: 14 },
+    "yugioh-tcg": { GLOBAL: 15 },
   };
 
   for (const game of GAMES) {
@@ -563,7 +567,7 @@ describe("real fixtures: cross-origin pairing rate per game", () => {
     // candidates landing on zero extra sets is the whole claim of that change.
     "pokemon-tcg": { candidates: 11, sets: 5, paired: 3 },
     "riftbound": { candidates: 10, sets: 7, paired: 3 },
-    "yugioh-tcg": { candidates: 22, sets: 14, paired: 8 },
+    "yugioh-tcg": { candidates: 24, sets: 15, paired: 9 },
   };
 
   for (const game of GAMES) {

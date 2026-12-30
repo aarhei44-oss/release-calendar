@@ -1,7 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import type { UserRole } from "@/app/generated/prisma/client";
-import { startIngest, type IngestTotals } from "@/lib/ingest/orchestrate";
-import { runRetentionCleanupPass } from "@/lib/ingest/retention";
+import { JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS, startIngest, type IngestTotals } from "@/lib/ingest/orchestrate";
+import { runMonthlyCleanup, type CleanupOutcome } from "@/lib/ingest/cleanup";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { evaluateFreshness, PROVIDER_STALE_AFTER_HOURS, runProviderFreshnessAlarmPass } from "@/lib/ingest/freshness";
 import { replayRun, retryRun } from "@/lib/ingest/replay";
@@ -121,8 +121,19 @@ export async function triggerRescan(installId: string): Promise<{ started: boole
   return { started: true };
 }
 
-export async function triggerRetentionCleanup() {
-  return runRetentionCleanupPass();
+/**
+ * Runs the monthly cleanup now, by the same rules, even if this month's is done.
+ * Under the ingest lock, because it deletes what a run would be reading. Admins
+ * are told of the result by the next ingest run's alert.
+ */
+export async function triggerCleanup(): Promise<CleanupOutcome | { status: "BUSY" }> {
+  const lock = await ingestRepo.acquireJobLock(JOB_NAME, LOCK_SCOPE_KEY, LOCK_TTL_MS);
+  if (!lock) return { status: "BUSY" };
+  try {
+    return await runMonthlyCleanup({ now: new Date(), force: true });
+  } finally {
+    await ingestRepo.releaseJobLock(JOB_NAME, LOCK_SCOPE_KEY, lock.ownerId);
+  }
 }
 
 // ---------------------------------------------------------------------------

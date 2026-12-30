@@ -8,6 +8,7 @@ import {
   hasDate,
   isPastDate,
   isSameDate,
+  lastDayOf,
   oneDateContainsOther,
   originsAreIndependent,
   serializeDate,
@@ -473,11 +474,6 @@ function describeDate(date: CandidateDate | null): string {
 function isOver(date: CandidateDate, now: Date): boolean {
   const lastDay = lastDayOf(date);
   return lastDay !== null && lastDay.getTime() + MS_PER_DAY <= now.getTime();
-}
-
-function lastDayOf(date: CandidateDate | null): Date | null {
-  if (!date || date.kind === "TBD") return null;
-  return date.kind === "EXACT" ? date.date : date.end;
 }
 
 // ---------------------------------------------------------------------------

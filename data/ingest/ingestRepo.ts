@@ -117,48 +117,6 @@ export async function getInstallsForScan(scopeType: ScanScopeType, scopeId?: str
 }
 
 /**
- * Permanently deletes ReleaseEvents whose date is more than `olderThanDays`
- * old, for lib/ingest/retention.ts's runRetentionCleanupPass.
- */
-export async function deleteOldEvents(
-  installIds?: string[],
-  olderThanDays = 30,
-  excludeEventIds?: string[],
-  now: Date = new Date(),
-): Promise<number> {
-  const cutoff = new Date(now.getTime() - olderThanDays * 24 * 60 * 60 * 1000);
-  const result = await prisma.releaseEvent.deleteMany({
-    where: {
-      ...(installIds ? { productSet: { tcgProfileInstallId: { in: installIds } } } : {}),
-      ...(excludeEventIds && excludeEventIds.length > 0 ? { id: { notIn: excludeEventIds } } : {}),
-      OR: [
-        { dateType: "EXACT", dateExact: { lt: cutoff } },
-        { dateType: "RANGE", dateEnd: { lt: cutoff } },
-        { dateType: "WINDOW", windowEnd: { lt: cutoff } },
-      ],
-    },
-  });
-  return result.count;
-}
-
-/**
- * Permanently deletes ProductSets that have sat archived (merged away) for
- * more than `olderThanDays`. ProductSet has no date field of its own, so
- * this uses time-since-merge as its clock, independent of deleteOldEvents
- * (which already handles the events themselves by their own dates).
- */
-export async function deleteStaleArchivedProductSets(installIds?: string[], olderThanDays = 30): Promise<number> {
-  const cutoff = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000);
-  const result = await prisma.productSet.deleteMany({
-    where: {
-      archivedAt: { not: null, lt: cutoff },
-      ...(installIds ? { tcgProfileInstallId: { in: installIds } } : {}),
-    },
-  });
-  return result.count;
-}
-
-/**
  * Resolves event ids to enough context to name them in a subscriber/follower
  * notification (lib/ingest/notifications.ts's toScanChanges): which install,
  * and a human-readable game/product-set name.
@@ -666,18 +624,6 @@ export async function upsertProviderEtag(params: {
       lastFetchedAt: params.lastFetchedAt,
     },
   });
-}
-
-/**
- * Drops stored bodies older than `olderThanDays`. RawPayload is the one table
- * here that grows without bound (a body per provider per run, forever), and a
- * month is well past the window in which replaying a run is useful. Deletes
- * only the payloads: ProviderRun rows are small and are the run history.
- */
-export async function cleanupOldRawPayloads(olderThanDays = 30): Promise<number> {
-  const cutoff = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000);
-  const result = await prisma.rawPayload.deleteMany({ where: { fetchedAt: { lt: cutoff } } });
-  return result.count;
 }
 
 // ---------------------------------------------------------------------------

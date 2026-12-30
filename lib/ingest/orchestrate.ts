@@ -6,12 +6,15 @@ import type {
   ScanScopeType,
   ScanTrigger,
 } from "@/app/generated/prisma/client";
+import * as cleanupRepo from "@/data/ingest/cleanupRepo";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { logEvent } from "@/lib/logger";
 import { dispatchScanChangeNotifications } from "@/lib/notifications/dispatch";
 import { runAdminAlertPass } from "./alerts";
 import { applyVerdicts, type ApplyItem, type OpenReviewItem } from "./apply";
 import { buildStandingClaims, type OriginReads } from "./claims";
+import { findReturning, runMonthlyCleanup } from "./cleanup";
+import { isRecentEnough } from "./cutoff";
 import { derivePrereleaseEvents } from "./derivePrereleases";
 import { evaluateGate } from "./gate";
 import { collectAmbiguousCodes, normalizeSetCode, resolveSetIdentity } from "./identity";
@@ -226,6 +229,10 @@ async function executeIngest(
   const totals = emptyTotals();
 
   try {
+    // ---- The month's cleanup, if no run has done it yet. ----
+    // Before anything is fetched, and for every game whatever this run's scope.
+    await runMonthlyCleanup({ now });
+
     const installs = await ingestRepo.getInstallsForScan(scopeType, scopeId);
     const games = installs.map((install) => install.package.slug);
     const providers = providersForGames(games);
@@ -549,6 +556,7 @@ export async function runStagesFromPayloads(params: {
   // ---- Stage 3, per install: Identity ----
   const work: GateWork[] = [];
   const readsByInstall = new Map<string, InstallReads>();
+  const returning = findReturning(candidates, await cleanupRepo.listDeletedReleases(), now);
   for (const install of installs) {
     const forInstall = candidates.filter((candidate) => candidate.game === install.package.slug);
     readsByInstall.set(
@@ -562,9 +570,17 @@ export async function runStagesFromPayloads(params: {
         originsWithCandidates: new Set(forInstall.map((candidate) => candidate.origin)),
       }),
     );
-    if (forInstall.length === 0) continue;
 
-    const resolved = await resolveInstallCandidates(install.id, forInstall, totals);
+    // Providers drop old rows as of the day their page was fetched. A page read
+    // from storage may be older than the last cleanup, so the cutoff is applied
+    // again as of this run. After the reads above, because a page that lists
+    // only old products has still been read.
+    const current = forInstall.filter(
+      (candidate) => isRecentEnough(candidate.date, now) && !returning.has(candidate),
+    );
+    if (current.length === 0) continue;
+
+    const resolved = await resolveInstallCandidates(install.id, current, totals);
     for (const group of groupResolvedCandidates(resolved).values()) work.push({ install, group });
   }
 

@@ -8,7 +8,7 @@ import {
   type PageYield,
   type PublisherPageSpec,
 } from "./publisherHtml";
-import { isWithinForwardWindow, parseCandidateDateText } from "./shared";
+import { isRecentEnough, parseCandidateDateText } from "./shared";
 import type { FetchContext, Provider } from "./types";
 
 /**
@@ -60,8 +60,8 @@ const BASE_URL = "https://en.onepiece-cardgame.com/products/";
  * The first three pages of the product index.
  *
  * The list is ordered newest-announcement-first, twelve products to a page, and
- * on 2026-09-04 three pages reached back to a June 2026 release -- just past the
- * ninety-day forward window everything downstream filters on. Fetching further
+ * on 2026-09-04 three pages reached back to a June 2026 release -- past the
+ * intake cutoff (at most two months back) everything downstream filters on. Fetching further
  * would cost eighteen requests to read rows that are then discarded. Fetching
  * fewer would risk missing a near-future product announced a while ago, since
  * the ordering is by announcement rather than by release date.
@@ -122,7 +122,7 @@ function parseOnePiece(payload: RawPayloadRecord): Candidate[] {
       // contradict. The rendered text keeps the granularity the publisher meant.
       const date = parseCandidateDateText($time.text());
       if (date.kind === "TBD") return;
-      if (!isWithinForwardWindow(date, payload.fetchedAt)) return;
+      if (!isRecentEnough(date, payload.fetchedAt)) return;
 
       // A bracketed set code is what separates a card product from an
       // accessory on this page: Bandai prints one on every booster, deck and

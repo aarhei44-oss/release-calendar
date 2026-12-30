@@ -109,11 +109,11 @@ describe("playriftbound provider: field mapping", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Forward window
+// The intake cutoff
 // ---------------------------------------------------------------------------
 
-describe("playriftbound provider: forward window", () => {
-  it("drops a set dated more than 90 days in the past", () => {
+describe("playriftbound provider: the intake cutoff", () => {
+  it("drops a set dated before the cutoff", () => {
     const staleArticle = `<html><body><article><h2>Set 2: Spiritforged</h2><ul>
       <li><strong>3-Letter Code</strong>: SFD</li>
       <li class="ck-list-marker-bold"><strong>Dates</strong><ul>

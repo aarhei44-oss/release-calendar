@@ -456,6 +456,12 @@ export function primaryDate(date: CandidateDate | null | undefined): Date | null
   }
 }
 
+/** The last day a date covers: a range or window counts by its end. Null when undated. */
+export function lastDayOf(date: CandidateDate | null | undefined): Date | null {
+  if (!date || date.kind === "TBD") return null;
+  return date.kind === "EXACT" ? date.date : date.end;
+}
+
 /** Absolute distance in whole-ish days, or null when either side has no date at all. */
 export function dateGapDays(a: CandidateDate | null, b: CandidateDate | null): number | null {
   const left = primaryDate(a);

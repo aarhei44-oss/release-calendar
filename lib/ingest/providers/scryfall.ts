@@ -4,7 +4,7 @@ import { decodePayloadBody } from "../normalize";
 import type { Candidate, RawPayloadRecord } from "../types";
 import {
   failedPayload,
-  isWithinForwardWindow,
+  isRecentEnough,
   notModifiedPayload,
   okPayload,
   parseErrorFor,
@@ -144,7 +144,7 @@ function parseScryfall(payload: RawPayloadRecord): Candidate[] {
     }
 
     const date: Candidate["date"] = parsed ? { kind: "EXACT", date: parsed } : { kind: "TBD" };
-    if (!isWithinForwardWindow(date, payload.fetchedAt)) continue;
+    if (!isRecentEnough(date, payload.fetchedAt)) continue;
 
     // The join key. Emitted under the `tcgplayer` origin because that is whose
     // id space it belongs to -- identity.ts tries the candidate's own origin

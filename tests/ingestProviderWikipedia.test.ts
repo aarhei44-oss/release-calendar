@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ParseError } from "@/lib/ingest/normalize";
-import { FORWARD_WINDOW_DAYS } from "@/lib/ingest/providers/shared";
+import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { WIKIPEDIA_PAGES, wikipediaProvider } from "@/lib/ingest/providers/wikipedia";
 import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
 
@@ -17,6 +17,8 @@ import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
  * rather than assumed.
  */
 const FETCHED_AT = new Date("2026-09-04T21:00:00Z");
+/** The same pages read a few days earlier, when July releases were still recent enough to ingest. */
+const IN_AUGUST = new Date("2026-08-31T20:00:00.000Z");
 const FIXTURE = loadFixture("wikipedia.pages.json");
 
 function parse(value: unknown = FIXTURE, fetchedAt = FETCHED_AT) {
@@ -95,7 +97,7 @@ describe("wikipedia provider: field mapping", () => {
   });
 
   it("emits a separate PRERELEASE candidate from the prerelease column", () => {
-    const attackOfTheVine = parse().filter((candidate) => candidate.name === "Attack Of The Vine");
+    const attackOfTheVine = parse(FIXTURE, IN_AUGUST).filter((candidate) => candidate.name === "Attack Of The Vine");
     expect(attackOfTheVine.map((candidate) => candidate.type).sort()).toEqual(["PRERELEASE", "SHELF"]);
     const prerelease = attackOfTheVine.find((candidate) => candidate.type === "PRERELEASE");
     const shelf = attackOfTheVine.find((candidate) => candidate.type === "SHELF");
@@ -135,7 +137,7 @@ describe("wikipedia provider: identity hygiene", () => {
   });
 
   it("ignores navboxes and infoboxes", () => {
-    const games = new Set(parse().map((candidate) => candidate.game));
+    const games = new Set(parse(FIXTURE, IN_AUGUST).map((candidate) => candidate.game));
     expect(games).toEqual(new Set(["pokemon-tcg", "magic-the-gathering", "disney-lorcana", "riftbound", "flesh-and-blood"]));
     for (const candidate of parse()) {
       expect(candidate.name.length).toBeLessThan(120);
@@ -143,9 +145,9 @@ describe("wikipedia provider: identity hygiene", () => {
   });
 });
 
-describe("wikipedia provider: the forward window", () => {
+describe("wikipedia provider: the intake cutoff", () => {
   it("drops the decades of historical rows these articles are mostly made of", () => {
-    const cutoff = FETCHED_AT.getTime() - FORWARD_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    const cutoff = cleanupCutoff(FETCHED_AT).getTime();
     const candidates = parse();
     // The Magic article alone lists 400+ sets going back to 1993.
     expect(candidates.length).toBeLessThan(60);
@@ -164,7 +166,7 @@ describe("wikipedia provider: the forward window", () => {
 
   it("keeps an undated but genuinely named announced set as TBD", () => {
     // "Kaladesh: The Gift Box" has a real name and no date at all. Undated is
-    // not the same as unidentified: the forward window deliberately passes a
+    // not the same as unidentified: the cutoff deliberately passes a
     // TBD through (an announced-but-undated product is often the most
     // interesting row on the page), and a real name is enough to resolve it and
     // to show it. Only rows whose *name* says nothing are refused.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ParseError } from "@/lib/ingest/normalize";
-import { FORWARD_WINDOW_DAYS } from "@/lib/ingest/providers/shared";
+import { cleanupCutoff } from "@/lib/ingest/cutoff";
 import { ygoprodeckProvider } from "@/lib/ingest/providers/ygoprodeck";
 import { loadFixture, parseFixture } from "./fixtures/ingest/helpers";
 
@@ -71,9 +71,9 @@ describe("ygoprodeck provider: external ids", () => {
   });
 });
 
-describe("ygoprodeck provider: the forward window", () => {
+describe("ygoprodeck provider: the intake cutoff", () => {
   it("drops sets released more than the window ago and keeps future ones", () => {
-    const cutoff = FETCHED_AT.getTime() - FORWARD_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    const cutoff = cleanupCutoff(FETCHED_AT).getTime();
     const candidates = parse();
 
     for (const candidate of candidates) {

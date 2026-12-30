@@ -5,52 +5,12 @@ import { ParseError } from "../normalize";
 import { primaryDate, type CandidateDate, type RawPayloadRecord } from "../types";
 
 /**
- * Everything the concrete providers share: the forward window, date coercion,
+ * Everything the concrete providers share: the intake cutoff, date coercion,
  * and the RawPayload framing helpers.
  */
 
-// ---------------------------------------------------------------------------
-// The forward window
-// ---------------------------------------------------------------------------
-
-/**
- * How far into the past a candidate may be dated and still be ingested.
- *
- * This is the single most important number in the provider layer. v1 had no
- * such filter: it ingested every historical row on every source page -- roughly
- * 3,200 events a night -- then deleted 3,173 of them again as duplicates or
- * strays. That churn was simultaneously the pipeline's performance problem
- * (thousands of writes and deletes per run for no change in what users see) and
- * its biggest site-ban risk (a nightly full-catalogue rewrite looks exactly
- * like an abusive scrape).
- *
- * Ninety days is chosen so that a set which shipped last quarter is still
- * present for corroboration and for the lifecycle pass to reason about, while
- * a decade of historical set lists never enters the pipeline at all.
- *
- * Applied at parse time, deliberately: a row dropped here never becomes a
- * Candidate, never gets an identity, and never reaches the gate.
- */
-export const FORWARD_WINDOW_DAYS = 90;
-
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-/**
- * Whether a candidate's date is recent enough to ingest.
- *
- * A TBD date passes. That is not an oversight: an announced-but-undated product
- * is a legitimate candidate -- often the most interesting kind -- and there is
- * no sense in which it is "old". Only a date that is definitely behind us gets
- * dropped.
- *
- * `reference` is the payload's own fetchedAt rather than the wall clock, so a
- * replay of a stored payload filters exactly as the original run did.
- */
-export function isWithinForwardWindow(date: CandidateDate, reference: Date): boolean {
-  const anchor = primaryDate(date);
-  if (!anchor) return true;
-  return anchor.getTime() >= reference.getTime() - FORWARD_WINDOW_DAYS * MS_PER_DAY;
-}
+/** Every provider drops rows older than the cutoff as it parses, measured from when the page was fetched. */
+export { isRecentEnough } from "../cutoff";
 
 // ---------------------------------------------------------------------------
 // Dates
@@ -77,7 +37,7 @@ const RANGE_SPLIT = /\s*(?:–|—|\s-\s|\sto\s)\s*/;
  *  - Ranges ("July 1999 – March 2003"), which is how Bulbapedia states an
  *    ongoing promo *series* rather than a single release. Parsing these
  *    matters more than it looks: left as TBD they would sail straight through
- *    the forward-window filter, and a decade of discontinued promo lines would
+ *    the intake cutoff, and a decade of discontinued promo lines would
  *    take up permanent residence on the calendar as dateless rumours. Read as
  *    a range starting in 1999, they are dropped like any other old row.
  *
@@ -95,7 +55,7 @@ export function parseCandidateDateText(raw: string): CandidateDate {
     if (start.kind !== "TBD") {
       const end = parseSingleDateText(parts[1]);
       // An open-ended range ("January 2023 – Present") keeps its start, which
-      // is all the forward-window filter needs.
+      // drops a series that began long ago as an old release.
       if (end.kind === "TBD") return start;
       const startAt = primaryDate(start);
       const endAt = end.kind === "EXACT" ? end.date : end.end;

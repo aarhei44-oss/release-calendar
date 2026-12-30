@@ -140,6 +140,31 @@ describe("deriving from a confirmed shelf date", () => {
   });
 });
 
+describe("the cutoff", () => {
+  // Shipped on 3 July, so its Friday before is 26 June. In August the cutoff is 1 July.
+  const shipped = anchor({ status: "RELEASED", date: exact("2026-07-03T00:00:00.000Z") });
+  const now = new Date("2026-08-01T00:00:00.000Z");
+
+  it("does not recreate a prerelease the monthly cleanup deleted while its release is kept", async () => {
+    const { deps, recorded } = fakeDeps({ anchors: [shipped] });
+    await derivePrereleaseEvents({ installIds: INSTALLS, now }, deps);
+    expect(recorded.upserts).toEqual([]);
+
+    // The night before, when the cutoff was still 1 June, it was wanted.
+    await derivePrereleaseEvents({ installIds: INSTALLS, now: new Date("2026-07-31T00:00:00.000Z") }, deps);
+    expect(recorded.upserts.map((row) => isoOf(row.date))).toEqual(["2026-06-26"]);
+  });
+
+  it("does not hide one that the cleanup hasn't deleted yet", async () => {
+    const { deps, recorded } = fakeDeps({
+      anchors: [shipped],
+      derived: [derivedRow({ status: "RELEASED", date: exact("2026-06-26T00:00:00.000Z") })],
+    });
+    await derivePrereleaseEvents({ installIds: INSTALLS, now }, deps);
+    expect(recorded.archived).toEqual([]);
+  });
+});
+
 describe("what does not anchor a prerelease", () => {
   it("declines a shelf date that is not CONFIRMED", async () => {
     for (const status of ["RUMORED", "ANNOUNCED", "CANCELLED"] as const) {

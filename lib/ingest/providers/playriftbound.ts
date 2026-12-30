@@ -6,7 +6,7 @@ import { decodePayloadBody } from "../normalize";
 import type { Candidate, CandidateDate, RawPayloadRecord } from "../types";
 import {
   failedPayload,
-  isWithinForwardWindow,
+  isRecentEnough,
   notModifiedPayload,
   okPayload,
   parseCandidateDateText,
@@ -282,13 +282,13 @@ function parseArticle(args: { slug: string; html: string; url: string; fetchedAt
     const externalIds = { [ORIGIN]: `${slug}:${slugifyName(name)}` };
     const base = { origin: ORIGIN, game: GAME, name, code, region: "GLOBAL" as const, url };
 
-    if (releaseDate && releaseDate.kind !== "TBD" && isWithinForwardWindow(releaseDate, fetchedAt)) {
+    if (releaseDate && releaseDate.kind !== "TBD" && isRecentEnough(releaseDate, fetchedAt)) {
       candidates.push({ ...base, externalIds: { ...externalIds }, date: releaseDate, type: "SHELF" });
     }
     // Unlike the shelf date, a dateless Pre-Rift is not worth an event: "this
     // set will have a Pre-Rift at some point" is not news, and every other
     // origin already covers "announced but undated" for the shelf date.
-    if (prereleaseDate && prereleaseDate.kind !== "TBD" && isWithinForwardWindow(prereleaseDate, fetchedAt)) {
+    if (prereleaseDate && prereleaseDate.kind !== "TBD" && isRecentEnough(prereleaseDate, fetchedAt)) {
       candidates.push({ ...base, externalIds: { ...externalIds }, date: prereleaseDate, type: "PRERELEASE" });
     }
   });

@@ -7,7 +7,7 @@ import { decodePayloadBody } from "../normalize";
 import type { Candidate, Origin, RawPayloadRecord } from "../types";
 import {
   failedPayload,
-  isWithinForwardWindow,
+  isRecentEnough,
   notModifiedPayload,
   okPayload,
   parseCandidateDateText,
@@ -322,7 +322,7 @@ function parseWikiPage(args: {
       };
 
       const shelfDate = parseCandidateDateText(cellText(dateIndex));
-      if (isWithinForwardWindow(shelfDate, fetchedAt)) {
+      if (isRecentEnough(shelfDate, fetchedAt)) {
         candidates.push({ ...base, externalIds: { ...externalIds }, date: shelfDate, type: "SHELF" });
       }
 
@@ -330,7 +330,7 @@ function parseWikiPage(args: {
         const prereleaseDate = parseCandidateDateText(cellText(prereleaseIndex));
         // Unlike the shelf row, a dateless prerelease is not worth an event:
         // "this product will have a prerelease at some point" is not news.
-        if (prereleaseDate.kind !== "TBD" && isWithinForwardWindow(prereleaseDate, fetchedAt)) {
+        if (prereleaseDate.kind !== "TBD" && isRecentEnough(prereleaseDate, fetchedAt)) {
           candidates.push({ ...base, externalIds: { ...externalIds }, date: prereleaseDate, type: "PRERELEASE" });
         }
       }

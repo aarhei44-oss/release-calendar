@@ -4,7 +4,7 @@ import { decodePayloadBody } from "../normalize";
 import type { Candidate, RawPayloadRecord } from "../types";
 import {
   failedPayload,
-  isWithinForwardWindow,
+  isRecentEnough,
   notModifiedPayload,
   okPayload,
   parseErrorFor,
@@ -271,7 +271,7 @@ function parseTcgcsv(payload: RawPayloadRecord): Candidate[] {
       }
 
       const date: Candidate["date"] = parsed ? { kind: "EXACT", date: parsed } : { kind: "TBD" };
-      if (!isWithinForwardWindow(date, payload.fetchedAt)) continue;
+      if (!isRecentEnough(date, payload.fetchedAt)) continue;
 
       const name = group.name.trim();
       if (!name) continue;

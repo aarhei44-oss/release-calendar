@@ -1,3 +1,5 @@
+import * as cleanupRepo from "@/data/ingest/cleanupRepo";
+import type { CleanupCounts } from "@/data/ingest/cleanupRepo";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
 import { logEvent } from "@/lib/logger";
 import { dispatchAdminAlarm, type AdminAlarm } from "@/lib/notifications/dispatch";
@@ -15,8 +17,15 @@ import type { RunDiffChange } from "./types";
 
 export type AlertItem = Awaited<ReturnType<typeof ingestRepo.getUnannouncedReviewItems>>[number];
 
+export type AlertCleanup = Pick<
+  Awaited<ReturnType<typeof cleanupRepo.getUnannouncedCleanups>>[number],
+  "cutoff" | "status" | "counts" | "note"
+>;
+
 export type AlertInput = {
   items: AlertItem[];
+  /** Cleanups admins haven't heard about: normally none, and one on the first run of a month. */
+  cleanups: AlertCleanup[];
   /** Releases marked cancelled this run, by name. */
   cancelled: string[];
   freshness: Pick<FreshnessAlarmResult, "alarmLines" | "recovered">;
@@ -41,8 +50,22 @@ function nameOf(item: AlertItem): string {
   return `${item.productSetName} (${item.gameName}${type}${region})`;
 }
 
+function describeCleanup({ cutoff, status, counts, note }: AlertCleanup): string {
+  const before = cutoff.toISOString().slice(0, 10);
+  if (status !== "SUCCEEDED") {
+    const what = status === "REFUSED" ? "stopped" : "failed";
+    return `Releases before ${before}: ${what}, nothing was deleted, because ${note ?? "of an unknown error"}. The next run tries again.`;
+  }
+  const c = counts as CleanupCounts;
+  return (
+    `Permanently deleted ${c.datedEvents} releases from before ${before} and ${c.undatedEvents} undated ones no source lists, ` +
+    `with ${c.userRows} comments, notes, follows, reactions and dismissals; ` +
+    `${c.productSets} products, ${c.payloads} stored pages and ${c.runs} old runs.`
+  );
+}
+
 /** Pure: the message for one run, or null when there is nothing to say. */
-export function buildAdminAlert({ items, cancelled, freshness }: AlertInput): AdminAlarm | null {
+export function buildAdminAlert({ items, cleanups, cancelled, freshness }: AlertInput): AdminAlarm | null {
   const sections: { title: string; lines: string[] }[] = [{ title: "Marked cancelled", lines: cancelled }];
 
   for (const reason of ["REMOVED_FROM_OFFICIAL", "LARGE_SHIFT", "CONFLICT", null]) {
@@ -61,6 +84,7 @@ export function buildAdminAlert({ items, cancelled, freshness }: AlertInput): Ad
         .map((item) => `${nameOf(item)}: ${item.resolvedNote ?? "ended"}`),
     });
   }
+  sections.push({ title: "Monthly cleanup", lines: cleanups.map(describeCleanup) });
   sections.push({ title: "Sources that can't be read", lines: freshness.alarmLines });
   sections.push({ title: "Sources working again", lines: freshness.recovered });
 
@@ -93,10 +117,16 @@ export async function runAdminAlertPass(params: { now: Date; changes: RunDiffCha
     (context) => `${context.productSetName} (${context.gameName})`,
   );
 
-  const alert = buildAdminAlert({ items, cancelled, freshness });
+  const cleanups = await cleanupRepo.getUnannouncedCleanups();
+
+  const alert = buildAdminAlert({ items, cleanups, cancelled, freshness });
   if (alert) await dispatchAdminAlarm(alert);
   await ingestRepo.markReviewItemsAnnounced(
     items.map((item) => ({ id: item.id, ended: item.resolvedAt !== null })),
+    now,
+  );
+  await cleanupRepo.markCleanupsAnnounced(
+    cleanups.map((cleanup) => cleanup.id),
     now,
   );
   logEvent({ action: "ingest.adminAlertPass", outcome: "success", announced: items.length, sent: alert !== null });

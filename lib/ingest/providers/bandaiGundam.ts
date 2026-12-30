@@ -8,7 +8,7 @@ import {
   type PageYield,
   type PublisherPageSpec,
 } from "./publisherHtml";
-import { isWithinForwardWindow, parseCandidateDateText } from "./shared";
+import { isRecentEnough, parseCandidateDateText } from "./shared";
 import type { FetchContext, Provider } from "./types";
 
 /**
@@ -85,7 +85,7 @@ function parseGundam(payload: RawPayloadRecord): Candidate[] {
         // shared date parser a Bandai-specific quirk.
         const date = parseCandidateDateText(dateText.replace(/,(\S)/g, ", $1"));
         if (date.kind === "TBD") return;
-        if (!isWithinForwardWindow(date, payload.fetchedAt)) return;
+        if (!isRecentEnough(date, payload.fetchedAt)) return;
 
         // The dedicated `.number` element on the carousels, else a bracketed
         // code at the end of the title on the product grids.
