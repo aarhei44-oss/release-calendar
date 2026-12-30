@@ -100,7 +100,6 @@ describe("GATE_THRESHOLDS", () => {
       agreementDays: 3,
       retailerCorroborationRuns: 7,
       largeShiftDays: 14,
-      absenceCancelDays: 14,
     });
   });
 });
@@ -576,12 +575,12 @@ describe("G6: a published date moving more than 14 days is flagged", () => {
 // G7 -- absence.
 // ---------------------------------------------------------------------------
 
-describe("G7: absence never unpublishes", () => {
+describe("G7: absence never unpublishes or cancels", () => {
   function absent(overrides: Partial<ClaimRecord> = {}): ClaimRecord {
     return claim({ origin: "official", seenInCurrentRun: false, lastSeenAt: daysBefore(5), ...overrides });
   }
 
-  it("goes stale, keeping the published date and status, inside the window", () => {
+  it("goes stale, keeping the published date and status", () => {
     const verdict = gate([absent()], publishedAt("2026-12-01T00:00:00.000Z"));
     expect(verdict.action).toBe("STALE");
     expect(verdict.rule).toBe("G7");
@@ -590,22 +589,16 @@ describe("G7: absence never unpublishes", () => {
     expect(verdict.status).toBe("CONFIRMED");
   });
 
-  it("cancels a still-future event at exactly 14 days of absence", () => {
-    const verdict = gate([absent({ lastSeenAt: daysBefore(14) })], publishedAt("2026-12-01T00:00:00.000Z"));
-    expect(verdict.action).toBe("STALE");
-    expect(verdict.reason).toBe("ABSENT_CANCELLED");
-    expect(verdict.status).toBe("CANCELLED");
-    // The date survives the cancellation -- that is the whole rule.
-    expect(verdict.date).toEqual(exact("2026-12-01T00:00:00.000Z"));
-  });
-
-  it("does not cancel one hour short of 14 days", () => {
-    const verdict = gate(
-      [absent({ lastSeenAt: new Date(daysBefore(14).getTime() + 60 * 60 * 1000) })],
-      publishedAt("2026-12-01T00:00:00.000Z"),
-    );
-    expect(verdict.reason).toBe("ABSENT");
-    expect(verdict.status).toBe("CONFIRMED");
+  it("never cancels an upcoming event, however long every source is silent", () => {
+    // An unchanged official page yields no claims, so silence of any length is
+    // normal. This rule once cancelled real releases at day 14.
+    for (const days of [13, 14, 31, 365]) {
+      const verdict = gate([absent({ lastSeenAt: daysBefore(days) })], publishedAt("2026-12-01T00:00:00.000Z"));
+      expect(verdict.action).toBe("STALE");
+      expect(verdict.reason).toBe("ABSENT");
+      expect(verdict.status).toBe("CONFIRMED");
+      expect(verdict.date).toEqual(exact("2026-12-01T00:00:00.000Z"));
+    }
   });
 
   it("never cancels an event whose date has already passed -- that is shipping, not cancellation", () => {
@@ -616,7 +609,7 @@ describe("G7: absence never unpublishes", () => {
     expect(verdict.date).toEqual(exact("2026-01-01T00:00:00.000Z"));
   });
 
-  it("does not re-cancel an event that is already cancelled", () => {
+  it("leaves an event that is already cancelled as it is", () => {
     const verdict = gate(
       [absent({ lastSeenAt: daysBefore(90) })],
       publishedAt("2026-12-01T00:00:00.000Z", "CANCELLED"),
@@ -625,10 +618,10 @@ describe("G7: absence never unpublishes", () => {
     expect(verdict.status).toBe("CANCELLED");
   });
 
-  it("cancels a dateless rumour that everyone stopped reporting", () => {
+  it("does not cancel a dateless rumour that everyone stopped reporting", () => {
     const verdict = gate([absent({ lastSeenAt: daysBefore(30) })], { date: null, status: "RUMORED" });
-    expect(verdict.reason).toBe("ABSENT_CANCELLED");
-    expect(verdict.status).toBe("CANCELLED");
+    expect(verdict.reason).toBe("ABSENT");
+    expect(verdict.status).toBe("RUMORED");
     expect(verdict.date).toBeNull();
   });
 
@@ -653,7 +646,8 @@ describe("G7: absence never unpublishes", () => {
     for (const days of [1, 14, 30, 365, 3650]) {
       const verdict = gate([absent({ lastSeenAt: daysBefore(days) })], publishedAt("2026-12-01T00:00:00.000Z"));
       expect(verdict.action).toBe("STALE");
-      expect(["ABSENT", "ABSENT_CANCELLED"]).toContain(verdict.reason);
+      expect(verdict.reason).toBe("ABSENT");
+      expect(verdict.status).toBe("CONFIRMED");
       // The date is still there, whatever happened.
       expect(verdict.date).toEqual(exact("2026-12-01T00:00:00.000Z"));
       // And the verdict vocabulary simply has no way to express a removal.
@@ -802,11 +796,11 @@ describe("determinism", () => {
     expect(b.confidence).toBeCloseTo(a.confidence, 10);
   });
 
-  it("does not read the system clock -- moving `now` alone changes an absence outcome", () => {
-    const absentClaim = claim({ origin: "official", seenInCurrentRun: false, lastSeenAt: NOW });
-    const published = publishedAt("2027-12-01T00:00:00.000Z");
-    expect(gate([absentClaim], published, NOW).reason).toBe("ABSENT");
-    expect(gate([absentClaim], published, new Date(NOW.getTime() + 14 * DAY_MS)).reason).toBe("ABSENT_CANCELLED");
+  it("does not read the system clock -- moving `now` alone changes a released event's outcome", () => {
+    const live = [claim({ origin: "official", tier: "OFFICIAL", date: exact("2026-12-01T00:00:00.000Z") })];
+    const published = publishedAt("2026-12-01T00:00:00.000Z", "RELEASED");
+    expect(gate(live, published, new Date("2026-11-01T00:00:00.000Z")).status).toBe("CONFIRMED");
+    expect(gate(live, published, new Date("2027-01-01T00:00:00.000Z")).status).toBe("RELEASED");
   });
 });
 

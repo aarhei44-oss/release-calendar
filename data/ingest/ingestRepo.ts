@@ -968,8 +968,8 @@ export async function getRunDiff(scanRunId: string) {
  * Derived prerelease rows are excluded explicitly as well as implicitly. They
  * carry no claims at all, so the clause above already skips them; stating it
  * outright means a future change that writes any claim against a derived row
- * cannot silently hand it to the absence sweep, which would cancel a date whose
- * only "source" is a shelf date the sweep never looks at.
+ * cannot silently hand it to the absence sweep, which knows nothing about the
+ * shelf date it is computed from.
  */
 export async function getIngestTrackedEvents(installIds: string[]) {
   if (installIds.length === 0) return [];

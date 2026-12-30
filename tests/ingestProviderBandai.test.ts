@@ -407,7 +407,7 @@ describe("Bandai providers: a page redesign fails loudly", () => {
   it("raises ParseError when no product rows match", () => {
     // The failure this guards against is not a crash, it is a *silence*: a
     // provider that yields nothing looks healthy in every log while the events
-    // it used to support age out through rule G7 as if cancelled.
+    // it used to support go unchecked.
     expect(() => parseOnePiece({ "op-products-1": "<html><body><p>hello</p></body></html>" })).toThrow(ParseError);
     expect(() => parseGundam({ "gundam-products": "<html><body><main></main></body></html>" })).toThrow(ParseError);
     expect(() =>

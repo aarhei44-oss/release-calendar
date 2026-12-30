@@ -332,10 +332,8 @@ export type VerdictReason =
   | "CONFLICT"
   /** G6: the agreed date moved further than a release date plausibly moves unannounced. */
   | "LARGE_SHIFT"
-  /** G7: nobody reported it this run, but not for long enough to mean anything. */
+  /** G7: nobody reported it this run. The event keeps its date and status. */
   | "ABSENT"
-  /** G7: absent long enough, and its date is still ahead of us -- treat as cancelled. */
-  | "ABSENT_CANCELLED"
   /** Evidence exists but no rule is satisfied yet. */
   | "AWAITING_CORROBORATION"
   /** A would-be qualifier is disputed, so it does not qualify. */

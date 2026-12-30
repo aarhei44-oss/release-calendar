@@ -213,9 +213,10 @@ ranking but **does not** decide what publishes. Thresholds live in one exported
 - **G4** — SPECULATIVE never publishes a date.
 - **G5** — two qualifying claims >3 days apart: hold the previous value, flag.
 - **G6** — a published date moving >14 days flags even on unanimous agreement.
-- **G7** — absence never unpublishes a future event; 14 days of unanimous
-  absence marks it CANCELLED. Only cancels *future* events — a past-dated
-  release dropping off its sources has shipped, not been cancelled.
+- **G7** — absence changes nothing: the event keeps its date and status.
+  Until 2026-12-30, 14 days of absence marked an upcoming event CANCELLED, which
+  cancelled real releases whose official page simply hadn't changed. Site owner's
+  rule: cancellation is never inferred, only taken from an official announcement.
 
 **Independence is by declared origin lineage** (`ORIGINS` in `lib/ingest/types.ts`,
 `derivesFrom`). Two origins where one derives from the other — or that share an

@@ -119,8 +119,8 @@ export type PageYield = { rows: number; dated: number };
  *
  * Raised rather than returning an empty list on purpose. A provider that
  * quietly yields nothing looks healthy in every log and dashboard while
- * contributing no evidence at all, and the events it used to support then age
- * out through rule G7 as though the product had been cancelled. Throwing makes
+ * contributing no evidence at all, and the events it used to support then sit
+ * at their last known dates with nobody checking them. Throwing makes
  * the run DEGRADED in ProviderRun (see orchestrate.ts's normalize loop), leaves
  * the response body on disk, and fails the fixture test in this repository
  * first -- which is where a page redesign should be noticed.

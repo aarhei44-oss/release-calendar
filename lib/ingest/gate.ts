@@ -4,11 +4,9 @@ import {
   ORIGINS,
   dateGapDays,
   datesAgreeWithin,
-  daysBetween,
   hasDate,
   isPastDate,
   originsAreIndependent,
-  primaryDate,
   serializeDate,
   tierRank,
   type CandidateDate,
@@ -43,10 +41,9 @@ import {
  *    reads of the system clock: `now` is an input. That is what makes replay
  *    (lib/ingest/replay.ts) meaningful -- re-running a stored run with a
  *    changed rule set gives a deterministic, diffable answer.
- *  - It never deletes or archives anything. The strongest thing it can say
- *    about a release that vanished from every source is CANCELLED (G7). A
- *    pipeline that can make user-visible history disappear on a scraping
- *    glitch is worse than one that occasionally holds a stale date.
+ *  - It never deletes, archives or cancels anything. A release that vanished
+ *    from every source keeps its date and status (G7): silence is not evidence,
+ *    and only an actual announcement can say a product was cancelled.
  */
 
 /**
@@ -63,10 +60,6 @@ import {
  *  - largeShiftDays: publishers announce delays. A date that moves more than
  *    two weeks with nobody saying anything is far more likely to be a parsing
  *    or identity error than a real schedule change.
- *  - absenceCancelDays: sources drop rows for boring reasons (a site redesign,
- *    a paginated list we stopped following). Two weeks of every source
- *    agreeing that a product no longer exists is a real signal; two days is
- *    an outage.
  */
 export const GATE_THRESHOLDS = {
   /** Max distance, in days, at which two dates count as the same date. */
@@ -75,8 +68,6 @@ export const GATE_THRESHOLDS = {
   retailerCorroborationRuns: 7,
   /** A published date moving further than this, in days, is flagged rather than applied. */
   largeShiftDays: 14,
-  /** Days of unanimous absence before a still-future event is cancelled. */
-  absenceCancelDays: 14,
 } as const;
 
 const DEFAULT_CONFIDENCE_WEIGHT = 0.8;
@@ -120,12 +111,11 @@ export function evaluateGate(input: GateInput): Verdict {
 
   // -------------------------------------------------------------------------
   // G7 -- absence. Checked first because with nothing observed this run there
-  // is no evidence for any other rule to weigh. Absence is never allowed to
-  // unpublish: the event keeps its date and, at worst, gains a CANCELLED
-  // status. There is deliberately no branch below that deletes or archives.
+  // is no evidence for any other rule to weigh. Absence changes nothing: the
+  // event keeps its date and its status, however long the silence lasts.
   // -------------------------------------------------------------------------
   if (live.length === 0) {
-    return absenceVerdict(claims, published, now);
+    return absenceVerdict(claims, published);
   }
 
   const dated = live.filter((claim) => hasDate(claim.date));
@@ -326,36 +316,26 @@ export function evaluateGate(input: GateInput): Verdict {
 // Rule G7's body, split out only for readability.
 // ---------------------------------------------------------------------------
 
-function absenceVerdict(claims: ClaimRecord[], published: PublishedState | null, now: Date): Verdict {
+/**
+ * Nobody reported the event this run, so nothing about it changes.
+ *
+ * This used to mark an upcoming event CANCELLED after 14 days of silence. But
+ * a run hears nothing from a source whose page is simply unchanged
+ * (NOT_MODIFIED), blocked, or unparseable, so official pages that sat still for
+ * two weeks had their correct dates cancelled: Digimon ST-25, ST-26 and the
+ * BT-27 prerelease on 2026-10-22, and Maze of Machines on 2026-11-20.
+ *
+ * Even a source that was read and no longer lists a product has not said it was
+ * cancelled. That takes an announcement, never an inference made here.
+ */
+function absenceVerdict(claims: ClaimRecord[], published: PublishedState | null): Verdict {
   const { confidence, status: derivedStatus } = scoreClaims(claims, published?.date ?? null);
-  const heldStatus = published?.status ?? derivedStatus;
-
-  const lastSeenAt = claims.reduce<Date | null>(
-    (latest, claim) => (latest === null || claim.lastSeenAt > latest ? claim.lastSeenAt : latest),
-    null,
-  );
-  const daysAbsent = lastSeenAt ? daysBetween(lastSeenAt, now) : 0;
-
-  // Only a *future* event can be cancelled by absence. A release whose date
-  // has already passed and which then drops off its source pages has simply
-  // shipped and been archived upstream -- that is the normal end of a
-  // product's life, not a cancellation, and marking it CANCELLED would rewrite
-  // correct history for every set we have ever tracked. The release lifecycle
-  // pass owns the past-dated case.
-  const publishedDate = published?.date ?? null;
-  const anchor = primaryDate(publishedDate);
-  const isFuture = anchor === null || anchor.getTime() > now.getTime();
-
-  const cancels =
-    isFuture && claims.length > 0 && daysAbsent >= GATE_THRESHOLDS.absenceCancelDays && heldStatus !== "CANCELLED";
-
   return {
     action: "STALE",
     rule: "G7",
-    reason: cancels ? "ABSENT_CANCELLED" : "ABSENT",
-    // Unchanged either way. Absence never unpublishes.
-    date: publishedDate,
-    status: cancels ? "CANCELLED" : heldStatus,
+    reason: "ABSENT",
+    date: published?.date ?? null,
+    status: published?.status ?? derivedStatus,
     confidence,
     review: null,
     streakResets: [],

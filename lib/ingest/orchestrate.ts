@@ -555,10 +555,9 @@ export async function runStagesFromPayloads(params: {
     }
   }
 
-  // ---- Stage 4b: the absence sweep, so rule G7 can actually fire. ----
-  // Events this run said nothing about are not simply skipped: silence is the
-  // input G7 reasons over, and an event nobody mentions is exactly the case
-  // the rule exists for.
+  // ---- Stage 4b: the absence sweep. ----
+  // Events this run said nothing about go through rule G7, which keeps their
+  // date and status, so the run diff records every tracked event.
   const trackedEvents = await ingestRepo.getIngestTrackedEvents(installIds);
   for (const event of trackedEvents) {
     if (touchedEventIds.has(event.id)) continue;

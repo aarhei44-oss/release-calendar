@@ -143,9 +143,8 @@ async function applyOne(
     date: verdict.date,
     status: verdict.status,
     confidence: verdict.confidence,
-    // An absence verdict must not refresh the freshness stamp -- that stamp is
-    // the very thing G7 counts days from, and bumping it here would make an
-    // absent event look permanently fresh and never reach the cancel threshold.
+    // An absence verdict must not refresh the freshness stamp: nobody reported
+    // this event, so it was not seen.
     lastSeenAt: item.claims.length > 0 ? now : null,
   });
 
@@ -170,7 +169,7 @@ async function applyOne(
       break;
     case "STALE":
       // Note what is *not* here: no delete, no archive, no soft-delete. A
-      // STALE verdict is a status change and nothing more (gate rule G7).
+      // STALE verdict keeps the event's date and status (gate rule G7).
       result.stale += 1;
       break;
   }
