@@ -13,6 +13,7 @@ import type {
   SourceDisposition,
   SourceTier,
 } from "@/app/generated/prisma/client";
+import { moveToComputedPrerelease } from "./mergeRepo";
 import { prisma } from "@/lib/prisma";
 import type { ProductCounts } from "@/lib/ingest/coverage";
 import { generateProductSetSlug } from "@/lib/ingest/productSetSlug";
@@ -1102,7 +1103,7 @@ export async function getShelfAnchors(installIds: string[]) {
 }
 
 /**
- * Prerelease dates that a real source already owns, keyed by product set.
+ * The prereleases a real source states, those it gives no date yet included.
  *
  * The derivation pass skips any slot one of these already covers. A stated date
  * beats a computed one even when they differ by a few days: the source is
@@ -1116,7 +1117,6 @@ export async function getSourcedPrereleaseDates(installIds: string[]) {
       type: "PRERELEASE",
       archivedAt: null,
       derivedFromEventId: null,
-      dateType: { not: "TBD" },
       productSet: { tcgProfileInstallId: { in: installIds }, archivedAt: null },
     },
     select: {
@@ -1191,6 +1191,10 @@ export async function getDerivedPrereleaseEvents(installIds: string[]) {
  * `archivedAt: null` on the update path is the un-retraction: a slot that was
  * archived when its shelf date lost CONFIRMED comes back as the same row, with
  * whatever was attached to it intact.
+ *
+ * With it on the calendar, a stated prerelease without a date is no longer shown,
+ * so what people attached to that one moves here, in the same transaction: if
+ * that fails, the calendar stays as it was, and the next run does both.
  */
 export async function upsertDerivedPrereleaseEvent(params: {
   productSetId: string;
@@ -1204,35 +1208,50 @@ export async function upsertDerivedPrereleaseEvent(params: {
   now: Date;
 }) {
   const columns = toEventDateColumns(params.date);
-  return prisma.releaseEvent.upsert({
-    where: {
-      derivedFromEventId_derivedSlot: {
+  return prisma.$transaction(async (tx) => {
+    const computed = await tx.releaseEvent.upsert({
+      where: {
+        derivedFromEventId_derivedSlot: {
+          derivedFromEventId: params.derivedFromEventId,
+          derivedSlot: params.derivedSlot,
+        },
+      },
+      update: {
+        region: params.region,
+        status: params.status,
+        confidence: params.confidence,
+        sourceSummary: params.sourceSummary,
+        lastSeenAt: params.now,
+        archivedAt: null,
+        ...columns,
+      },
+      create: {
+        productSetId: params.productSetId,
+        type: "PRERELEASE",
         derivedFromEventId: params.derivedFromEventId,
         derivedSlot: params.derivedSlot,
+        region: params.region,
+        status: params.status,
+        confidence: params.confidence,
+        sourceSummary: params.sourceSummary,
+        lastSeenAt: params.now,
+        ...columns,
       },
-    },
-    update: {
-      region: params.region,
-      status: params.status,
-      confidence: params.confidence,
-      sourceSummary: params.sourceSummary,
-      lastSeenAt: params.now,
-      archivedAt: null,
-      ...columns,
-    },
-    create: {
-      productSetId: params.productSetId,
-      type: "PRERELEASE",
-      derivedFromEventId: params.derivedFromEventId,
-      derivedSlot: params.derivedSlot,
-      region: params.region,
-      status: params.status,
-      confidence: params.confidence,
-      sourceSummary: params.sourceSummary,
-      lastSeenAt: params.now,
-      ...columns,
-    },
-  });
+    });
+    const undated = await tx.releaseEvent.findMany({
+      where: {
+        productSetId: computed.productSetId,
+        region: computed.region,
+        type: "PRERELEASE",
+        derivedFromEventId: null,
+        dateType: "TBD",
+        archivedAt: null,
+      },
+      select: { id: true },
+    });
+    for (const { id } of undated) await moveToComputedPrerelease(tx, id, computed.id);
+    return computed;
+  }, { timeout: 60_000 });
 }
 
 /**

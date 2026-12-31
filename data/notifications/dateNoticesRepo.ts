@@ -1,4 +1,5 @@
 import type { Prisma, ReleaseStatus } from "@/app/generated/prisma/client";
+import { findShownPrerelease } from "@/data/calendar/calendarRepo";
 import { prisma } from "@/lib/prisma";
 import {
   deserializeDate,
@@ -67,10 +68,24 @@ export async function listFollowedDates(): Promise<FollowedDate[]> {
   }));
 }
 
-/** Where each event that was merged away now lives. */
-export async function listMergedEvents(): Promise<Map<string, string>> {
-  const rows = await prisma.mergedEvent.findMany();
-  return new Map(rows.map((row) => [row.fromEventId, row.releaseEventId]));
+/** The event that took each other one's place: by a merge, or on the calendar, as a computed prerelease does for an undated one. */
+export async function listReplacedEvents(): Promise<Map<string, string>> {
+  const [merged, undated] = await Promise.all([
+    prisma.mergedEvent.findMany(),
+    prisma.releaseEvent.findMany({
+      where: { type: "PRERELEASE", dateType: "TBD", archivedAt: null },
+      select: { id: true, type: true, dateType: true, productSetId: true, region: true },
+    }),
+  ]);
+  const shownFor = new Map<string, string>();
+  for (const event of undated) {
+    const shownId = await findShownPrerelease(event);
+    if (shownId) shownFor.set(event.id, shownId);
+  }
+  return new Map([
+    ...shownFor,
+    ...merged.map((row) => [row.fromEventId, shownFor.get(row.releaseEventId) ?? row.releaseEventId] as const),
+  ]);
 }
 
 export async function listEventNames(eventIds: string[]) {

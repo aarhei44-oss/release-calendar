@@ -13,18 +13,18 @@ import type { PersonalChange } from "./types";
  * outside the gate: by a merge, and for prereleases computed from a release date.
  */
 
-/** Pure: which follows had their date change. `mergedInto` maps an event that was merged away to the one that stayed. */
+/** Pure: which follows had their date change. `replacedBy` maps an event to the one that took its place. */
 export function findDateMoves(
   before: FollowedDate[],
   after: FollowedDate[],
-  mergedInto: ReadonlyMap<string, string>,
+  replacedBy: ReadonlyMap<string, string>,
   repairedEventIds: ReadonlySet<string> = new Set(),
 ): DateMove[] {
   const shown = new Map<string, FollowedDate>();
   for (const follow of before) {
-    const key = `${follow.userId}\0${mergedInto.get(follow.eventId) ?? follow.eventId}`;
-    // Someone who followed both copies of a merged event compares the surviving one with itself.
-    if (!shown.has(key) || !mergedInto.has(follow.eventId)) shown.set(key, follow);
+    const key = `${follow.userId}\0${replacedBy.get(follow.eventId) ?? follow.eventId}`;
+    // Someone who followed both compares the one that stayed with itself.
+    if (!shown.has(key) || !replacedBy.has(follow.eventId)) shown.set(key, follow);
   }
 
   return after.flatMap(({ userId, eventId, date, hidden }) => {
@@ -47,7 +47,7 @@ export async function recordDateMoves(
   repairedEventIds?: ReadonlySet<string>,
 ): Promise<PersonalChange[]> {
   const after = await dateNoticesRepo.listFollowedDates();
-  const moves = findDateMoves(before, after, await dateNoticesRepo.listMergedEvents(), repairedEventIds);
+  const moves = findDateMoves(before, after, await dateNoticesRepo.listReplacedEvents(), repairedEventIds);
   await dateNoticesRepo.saveDateMoves(moves, now);
 
   const names = await dateNoticesRepo.listEventNames([...new Set(moves.map((move) => move.eventId))]);

@@ -8,7 +8,7 @@ import type { CandidateDate } from "@/lib/ingest/types";
  * *convergence*: for a given set of anchors the pass must always leave the same
  * rows in place, whatever it did last run.
  *
- * Tested against a hand-written fake of the six repo functions it uses (the
+ * Tested against a hand-written fake of the seven repo functions it uses (the
  * same seam apply.ts uses), so every case here is a pure statement about the
  * reconciliation rather than about Prisma.
  */
@@ -69,13 +69,13 @@ function derivedRow(overrides: Partial<Derived> = {}): Derived {
   };
 }
 
-type Recorded = { upserts: Upsert[]; archived: Array<{ id: string; now: Date }>; replaced: [computed: string, stated: string][] };
+type Recorded = { upserts: Upsert[]; archived: Array<{ id: string; now: Date }>; replaced: [computed: string, stated: string][]; moved: [undated: string, computed: string][] };
 
 function fakeDeps(state: { anchors?: Anchor[]; sourced?: Sourced[]; derived?: Derived[]; failUpsert?: boolean }): {
   deps: DerivePrereleaseDeps;
   recorded: Recorded;
 } {
-  const recorded: Recorded = { upserts: [], archived: [], replaced: [] };
+  const recorded: Recorded = { upserts: [], archived: [], replaced: [], moved: [] };
   const deps = {
     getShelfAnchors: async () => state.anchors ?? [],
     getSourcedPrereleaseDates: async () => state.sourced ?? [],
@@ -91,6 +91,9 @@ function fakeDeps(state: { anchors?: Anchor[]; sourced?: Sourced[]; derived?: De
     },
     replaceComputedPrerelease: async (computedId: string, statedId: string) => {
       recorded.replaced.push([computedId, statedId]);
+    },
+    moveUndatedPrerelease: async (undatedId: string, computedId: string) => {
+      recorded.moved.push([undatedId, computedId]);
     },
   } as unknown as DerivePrereleaseDeps;
   return { deps, recorded };
@@ -111,8 +114,8 @@ describe("deriving from a confirmed shelf date", () => {
 
       expect(result.written).toBe(2);
       expect(recorded.upserts.map((u) => [u.derivedSlot, isoOf(u.date)])).toEqual([
-        ["saturday-1", "2026-07-18"],
         ["saturday-2", "2026-07-11"],
+        ["saturday-1", "2026-07-18"],
       ]);
     })();
   });
@@ -122,7 +125,7 @@ describe("deriving from a confirmed shelf date", () => {
     await derivePrereleaseEvents({ installIds: INSTALLS, now: NOW }, deps);
 
     const keys = recorded.upserts.map((u) => `${u.derivedFromEventId}/${u.derivedSlot}`);
-    expect(keys).toEqual(["shelf-1/saturday-1", "shelf-1/saturday-2"]);
+    expect(keys).toEqual(["shelf-1/saturday-2", "shelf-1/saturday-1"]);
     expect(new Set(keys).size).toBe(2);
   });
 
@@ -228,13 +231,16 @@ describe("standing aside for a real source", () => {
     await derivePrereleaseEvents({ installIds: INSTALLS, now: NOW }, near.deps);
     expect(near.recorded.upserts).toEqual([]);
 
-    // Ten days out: a different occasion entirely, so the slot is still ours.
-    const far = fakeDeps({
-      anchors: [anchor()],
-      sourced: [{ id: "s", productSetId: "set-1", region: "GLOBAL", date: exact("2026-07-07T00:00:00.000Z") }],
-    });
+    // Ten days out, in a game with two weekends: a different occasion, so both slots are still ours.
+    const sourced: Sourced[] = [{ id: "s", productSetId: "set-1", region: "GLOBAL", date: exact("2026-07-01T00:00:00.000Z") }];
+    const far = fakeDeps({ anchors: [anchor({ game: "pokemon-tcg" })], sourced });
     await derivePrereleaseEvents({ installIds: INSTALLS, now: NOW }, far.deps);
-    expect(far.recorded.upserts).toHaveLength(1);
+    expect(far.recorded.upserts).toHaveLength(2);
+
+    // In a game with one prerelease per release there is no other occasion it could be.
+    const single = fakeDeps({ anchors: [anchor()], sourced });
+    await derivePrereleaseEvents({ installIds: INSTALLS, now: NOW }, single.deps);
+    expect(single.recorded.upserts).toEqual([]);
   });
 
   it("does not let one region's sourced date suppress another region's slot", async () => {
@@ -279,9 +285,13 @@ describe("standing aside for a real source", () => {
       expect(await replacedIn({ sourced: [stated("2026-07-11")], derived: [derivedRow(second)] })).toEqual([["derived-1", "s"]]);
     });
 
-    it("never one of another region, nor while the schedule still wants the row", async () => {
+    it("never one of another region, nor an undated one while the schedule still wants a row", async () => {
       expect(await replacedIn({ sourced: [{ ...stated("2026-07-17"), region: "JP" }], derived: [derivedRow()] })).toEqual([]);
-      expect(await replacedIn({ anchors: [anchor()], sourced: [stated("2026-06-26")], derived: [derivedRow()] })).toEqual([]);
+      const undated: Sourced = { ...stated("2026-07-17"), date: { kind: "TBD" } };
+      const old = derivedRow({ id: "old", derivedSlot: "old" });
+      expect(await replacedIn({ anchors: [anchor()], sourced: [undated], derived: [derivedRow(), old] })).toEqual([]);
+      // Once it doesn't, the undated one is all the calendar has left.
+      expect(await replacedIn({ sourced: [undated], derived: [derivedRow()] })).toEqual([["derived-1", "s"]]);
     });
 
     it("also for rows hidden long ago, which are the only ones replaceHiddenPrereleases touches", async () => {
@@ -291,7 +301,17 @@ describe("standing aside for a real source", () => {
 
       const { deps, recorded } = fakeDeps({ ...state, derived: [derivedRow({ derivedSlot: "old" }), hidden] });
       expect(await replaceHiddenPrereleases({ installIds: INSTALLS, now: NOW }, deps)).toBe(0);
-      expect(recorded).toEqual({ upserts: [], archived: [], replaced: [["hidden", "s"]] });
+      expect(recorded).toEqual({ upserts: [], archived: [], replaced: [["hidden", "s"]], moved: [] });
+    });
+
+    it("for an undated one, the first weekend's of those already shown", async () => {
+      const weekend = (id: string, day: string) => derivedRow({ id, game: "pokemon-tcg", derivedSlot: id, date: exact(`${day}T00:00:00.000Z`) });
+      const { deps, recorded } = fakeDeps({
+        sourced: [{ ...stated("2026-07-17"), date: { kind: "TBD" } }],
+        derived: [weekend("second", "2026-07-18"), weekend("first", "2026-07-11")],
+      });
+      expect(await replaceHiddenPrereleases({ installIds: INSTALLS, now: NOW }, deps)).toBe(0);
+      expect(recorded).toEqual({ upserts: [], archived: [], replaced: [], moved: [["s", "first"]] });
     });
   });
 });
@@ -436,8 +456,8 @@ describe("which shelf events get a derived prerelease at all", () => {
     await derivePrereleaseEvents({ installIds: INSTALLS, now: NOW }, deps);
 
     expect(recorded.upserts.map((u) => `${u.derivedFromEventId}/${u.derivedSlot}`)).toEqual([
-      "shelf-dlr/saturday-1",
       "shelf-dlr/saturday-2",
+      "shelf-dlr/saturday-1",
     ]);
     expect(recorded.archived.map((entry) => entry.id).sort()).toEqual(["old-30c", "old-dlr-1", "old-dlr-2"]);
   });

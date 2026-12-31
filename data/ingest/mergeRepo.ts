@@ -129,28 +129,61 @@ export async function mergeProducts(params: {
 export async function replaceComputedPrerelease(computedId: string, statedId: string, now: Date): Promise<void> {
   await prisma.$transaction(
     async (tx) => {
-      // Unlike two copies of a product, these were rarely on the calendar together,
-      // so having hidden the computed one is not a choice for the stated one. It
-      // stays hidden, unless that person has done something with the stated event.
-      const active = { some: { releaseEventId: statedId } };
-      const hiddenBy = await tx.eventDismissal.findMany({
-        where: {
-          releaseEventId: computedId,
-          user: {
-            eventDismissals: { none: { releaseEventId: statedId } },
-            NOT: { OR: [{ eventFollows: active }, { eventPersonalNotes: active }, { eventReactions: active }] },
-          },
-        },
-      });
-      await mergeEvents(tx, { keepId: statedId, dropId: computedId, takeState: false }, now);
-      for (const { userId, createdAt } of hiddenBy) {
-        await tx.eventDismissal.create({
-          data: { userId, releaseEventId: statedId, createdAt, movedFromReleaseEventId: computedId },
-        });
-      }
+      await keepingDismissals(tx, computedId, statedId, () =>
+        mergeEvents(tx, { keepId: statedId, dropId: computedId, takeState: false }, now),
+      );
     },
     { timeout: MERGE_TIMEOUT_MS },
   );
+}
+
+/**
+ * Moves what people attached to an undated stated prerelease to the computed one
+ * the calendar shows instead (calendarRepo's dropSupersededDatelessPrereleases).
+ * The stated event itself stays: its source still lists it, and would only have
+ * it created again. If it gets a date, replaceComputedPrerelease brings
+ * everything back.
+ */
+export async function moveToComputedPrerelease(tx: Prisma.TransactionClient, undatedId: string, computedId: string) {
+  await keepingDismissals(tx, undatedId, computedId, async () => {
+    const keep = await tx.releaseEvent.findUniqueOrThrow({ where: { id: computedId } });
+    await moveAttachments(tx, { id: computedId, visible: keep.archivedAt === null }, { id: undatedId, visible: false });
+    // What is left is what the computed event already has. It must not be moved, or joined, again.
+    const where = { releaseEventId: undatedId };
+    await tx.eventFollow.deleteMany({ where });
+    await tx.eventPersonalNote.deleteMany({ where });
+    await tx.eventReaction.deleteMany({ where });
+    await tx.eventDismissal.deleteMany({ where });
+    await tx.dateNotice.deleteMany({ where });
+  });
+}
+
+export async function moveUndatedPrerelease(undatedId: string, computedId: string): Promise<void> {
+  await prisma.$transaction((tx) => moveToComputedPrerelease(tx, undatedId, computedId), { timeout: MERGE_TIMEOUT_MS });
+}
+
+/**
+ * For a stated and a computed prerelease. Unlike two copies of a product, they
+ * are rarely on the calendar together, so having hidden one is not a choice for
+ * the other. It stays hidden, unless that person has done something with the other.
+ */
+async function keepingDismissals(tx: Prisma.TransactionClient, fromId: string, toId: string, move: () => Promise<void>) {
+  const active = { some: { releaseEventId: toId } };
+  const hiddenBy = await tx.eventDismissal.findMany({
+    where: {
+      releaseEventId: fromId,
+      user: {
+        eventDismissals: { none: { releaseEventId: toId } },
+        NOT: { OR: [{ eventFollows: active }, { eventPersonalNotes: active }, { eventReactions: active }] },
+      },
+    },
+  });
+  await move();
+  for (const { userId, createdAt } of hiddenBy) {
+    await tx.eventDismissal.create({
+      data: { userId, releaseEventId: toId, createdAt, movedFromReleaseEventId: fromId },
+    });
+  }
 }
 
 function asObject(meta: Prisma.JsonValue): Prisma.JsonObject {
@@ -181,50 +214,7 @@ async function mergeEvents(tx: Prisma.TransactionClient, pair: MergePlan["pairs"
   }
   await tx.sourceClaim.updateMany({ where: { releaseEventId: dropId }, data: toKeep });
 
-  // ---- What people attached. ----
-  await tx.userNote.updateMany({ where: { releaseEventId: dropId }, data: toKeep });
-
-  const followers = await tx.eventFollow.findMany({ where: { releaseEventId: keepId }, select: { userId: true } });
-  await tx.eventFollow.updateMany({
-    where: { releaseEventId: dropId, userId: { notIn: followers.map((row) => row.userId) } },
-    data: toKeep,
-  });
-  await mergeDateNotices(tx, dropId, keepId);
-
-  for (const note of await tx.eventPersonalNote.findMany({ where: { releaseEventId: dropId } })) {
-    const own = await tx.eventPersonalNote.findUnique({
-      where: { userId_releaseEventId: { userId: note.userId, releaseEventId: keepId } },
-    });
-    if (!own) await tx.eventPersonalNote.update({ where: { id: note.id }, data: toKeep });
-    else if (own.content.trim() !== note.content.trim()) {
-      await tx.eventPersonalNote.update({ where: { id: own.id }, data: { content: `${own.content}\n\n${note.content}` } });
-    }
-  }
-
-  // One reaction each: the one picked last.
-  for (const reaction of await tx.eventReaction.findMany({ where: { releaseEventId: dropId } })) {
-    const own = await tx.eventReaction.findUnique({
-      where: { userId_releaseEventId: { userId: reaction.userId, releaseEventId: keepId } },
-    });
-    if (!own) await tx.eventReaction.update({ where: { id: reaction.id }, data: toKeep });
-    else if (reaction.updatedAt > own.updatedAt) {
-      await tx.eventReaction.update({ where: { id: own.id }, data: { emoji: reaction.emoji } });
-    }
-  }
-
-  // Dismissing one of two copies may have meant "I have the other one", so the
-  // merged event is hidden only from someone who could see neither.
-  const dismissedKeep = await dismissers(tx, keepId);
-  const dismissedDrop = await dismissers(tx, dropId);
-  const hidden = [...new Set([...dismissedKeep, ...dismissedDrop])].filter(
-    (userId) =>
-      (keep.archivedAt !== null || dismissedKeep.has(userId)) && (drop.archivedAt !== null || dismissedDrop.has(userId)),
-  );
-  await tx.eventDismissal.deleteMany({ where: { releaseEventId: keepId, userId: { notIn: hidden } } });
-  await tx.eventDismissal.updateMany({
-    where: { releaseEventId: dropId, userId: { in: hidden.filter((userId) => !dismissedKeep.has(userId)) } },
-    data: toKeep,
-  });
+  await moveAttachments(tx, { id: keepId, visible: keep.archivedAt === null }, { id: dropId, visible: drop.archivedAt === null });
 
   // ---- The decision log. Open issues are about a date, so the ones about the date not kept have ended. ----
   await tx.reviewItem.updateMany({
@@ -263,6 +253,60 @@ async function mergeEvents(tx: Prisma.TransactionClient, pair: MergePlan["pairs"
 
   // Only what the kept event already has is still attached: a second follow, a joined note.
   await tx.releaseEvent.delete({ where: { id: dropId } });
+}
+
+/** Moves what people attached to one event to another. Anything they have on both is left behind, joined or outdone. */
+async function moveAttachments(
+  tx: Prisma.TransactionClient,
+  keep: { id: string; visible: boolean },
+  drop: { id: string; visible: boolean },
+) {
+  const [keepId, dropId] = [keep.id, drop.id];
+  const toKeep = { releaseEventId: keepId, movedFromReleaseEventId: dropId };
+
+  await tx.userNote.updateMany({ where: { releaseEventId: dropId }, data: toKeep });
+
+  const followers = await tx.eventFollow.findMany({ where: { releaseEventId: keepId }, select: { userId: true } });
+  await tx.eventFollow.updateMany({
+    where: { releaseEventId: dropId, userId: { notIn: followers.map((row) => row.userId) } },
+    data: toKeep,
+  });
+  await mergeDateNotices(tx, dropId, keepId);
+
+  for (const note of await tx.eventPersonalNote.findMany({ where: { releaseEventId: dropId } })) {
+    const own = await tx.eventPersonalNote.findUnique({
+      where: { userId_releaseEventId: { userId: note.userId, releaseEventId: keepId } },
+    });
+    if (!own) await tx.eventPersonalNote.update({ where: { id: note.id }, data: toKeep });
+    else if (own.content.trim() !== note.content.trim()) {
+      await tx.eventPersonalNote.update({ where: { id: own.id }, data: { content: `${own.content}\n\n${note.content}` } });
+    }
+  }
+
+  // One reaction each: the one picked last.
+  for (const reaction of await tx.eventReaction.findMany({ where: { releaseEventId: dropId } })) {
+    const own = await tx.eventReaction.findUnique({
+      where: { userId_releaseEventId: { userId: reaction.userId, releaseEventId: keepId } },
+    });
+    if (!own) await tx.eventReaction.update({ where: { id: reaction.id }, data: toKeep });
+    else if (reaction.updatedAt > own.updatedAt) {
+      await tx.eventReaction.update({ where: { id: own.id }, data: { emoji: reaction.emoji } });
+    }
+  }
+
+  // Dismissing one of two copies may have meant "I have the other one", so the
+  // merged event is hidden only from someone who could see neither.
+  const dismissedKeep = await dismissers(tx, keepId);
+  const dismissedDrop = await dismissers(tx, dropId);
+  const hidden = [...new Set([...dismissedKeep, ...dismissedDrop])].filter(
+    (userId) =>
+      (!keep.visible || dismissedKeep.has(userId)) && (!drop.visible || dismissedDrop.has(userId)),
+  );
+  await tx.eventDismissal.deleteMany({ where: { releaseEventId: keepId, userId: { notIn: hidden } } });
+  await tx.eventDismissal.updateMany({
+    where: { releaseEventId: dropId, userId: { in: hidden.filter((userId) => !dismissedKeep.has(userId)) } },
+    data: toKeep,
+  });
 }
 
 async function dismissers(tx: Prisma.TransactionClient, releaseEventId: string): Promise<Set<string>> {

@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import type { DateType, Prisma, ReleaseEventType, ReleaseStatus } from "@/app/generated/prisma/client";
+import type { DateType, Prisma, ReleaseEvent, ReleaseEventType, ReleaseStatus } from "@/app/generated/prisma/client";
 
 export type CalendarFilters = {
   installIds?: string[];
@@ -322,12 +322,34 @@ export async function getMergedProductSlug(gameSlug: string, setSlug: string): P
   return merge?.productSet.slug ?? null;
 }
 
-/** One event with everything its card shows. The id of an event that was merged into another finds the one that stayed. */
-export async function getEventDetail(eventId: string) {
+/** The dated prerelease shown instead of an undated one: see dropSupersededDatelessPrereleases. The earliest, if there are two. */
+export async function findShownPrerelease(
+  event: Pick<ReleaseEvent, "type" | "dateType" | "productSetId" | "region">,
+): Promise<string | null> {
+  if (event.type !== "PRERELEASE" || event.dateType !== "TBD") return null;
+  const shown = await prisma.releaseEvent.findFirst({
+    where: {
+      type: "PRERELEASE",
+      archivedAt: null,
+      dateType: { not: "TBD" },
+      productSetId: event.productSetId,
+      region: event.region,
+    },
+    select: { id: true },
+    orderBy: [{ dateExact: "asc" }, { dateStart: "asc" }, { windowStart: "asc" }],
+  });
+  return shown?.id ?? null;
+}
+
+/** One event with everything its card shows. The id of an event that another took the place of finds that one. */
+export async function getEventDetail(eventId: string): Promise<Awaited<ReturnType<typeof findEventDetail>>> {
   const event = await findEventDetail(eventId);
-  if (event) return event;
+  if (event) {
+    const shownId = await findShownPrerelease(event);
+    return shownId ? findEventDetail(shownId) : event;
+  }
   const merged = await prisma.mergedEvent.findUnique({ where: { fromEventId: eventId } });
-  return merged ? findEventDetail(merged.releaseEventId) : null;
+  return merged ? getEventDetail(merged.releaseEventId) : null;
 }
 
 async function findEventDetail(eventId: string) {
