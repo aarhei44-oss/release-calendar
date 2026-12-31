@@ -149,6 +149,26 @@ event key and would orphan follows. (4) Flesh and Blood has no prerelease rule:
 one official data point (Usurp the Shadow Throne, Fri 2026-09-18 to Thu
 2026-09-24) is not enough to encode one.
 
+**Update 2026-12-31: evidence, matching and cleanup reworked.** Where anything
+below differs, this is what holds now:
+
+- **A source's last word stands** until its page is read again and says otherwise
+  (`claims.ts`). An unchanged, blocked or unparseable page keeps its claims, so
+  the gate no longer weighs only what one run happened to observe.
+- **A parser fix takes effect by raising the provider's `parserVersion`**: its
+  stored page is then read again once. Deleting `ProviderEtag` rows is not needed.
+- **Nothing waits for a person.** The review queue is now a read-only decision log
+  (`app/admin/DecisionLogTab.tsx`). Admins get at most one message per run
+  (`alerts.ts`), announcing each issue when it starts and when it ends.
+- **One monthly cleanup** (`cleanup.ts`) replaces `retention.ts`. One cutoff, the
+  first day of the previous month (`cutoff.ts`), decides both what is deleted and
+  what is let in, in place of the 90-day forward window.
+- **Products are merged automatically on exact evidence** (`merge.ts`), and names
+  and invented codes are updated from the best source (`naming.ts`).
+- **The pipeline looks for gaps in its own coverage** (`coverage.ts`).
+- **Followers are told when a date moves** (`lib/notifications/dateMoves.ts`).
+- All runs share one lock, and only the latest run can be replayed or retried.
+
 Design doc (options analysis + full architecture, with the measured v1
 diagnosis): https://claude.ai/code/artifact/eb5f4531-8d53-4683-946a-6ea917a7329b
 
@@ -176,8 +196,8 @@ source; and there was no politeness budget beyond a concurrency constant.
   Pro/Max subscription **cannot** fund this — server-side calls need Anthropic
   API credits, a separate billing relationship.
 - **No human-in-the-loop as routine.** Correctness is structural: a deterministic
-  gate, not editorial review. The review queue exists only for what the gate
-  can't decide.
+  gate, not editorial review. What the gate finds doubtful is logged, and settles
+  itself.
 - All v1 scrape logic is considered **dropped**. It stays on disk only until cutover.
 - Retention **hard-deletes**, including events with user interactions attached
   (`EventFollow`, `EventReaction`, etc. cascade). Accepted deliberately.
@@ -207,16 +227,18 @@ Rules decide visibility; confidence is computed and stored for display and queue
 ranking but **does not** decide what publishes. Thresholds live in one exported
 `GATE_THRESHOLDS` const.
 
-- **G1** — publish on one OFFICIAL claim.
-- **G2** — else publish on two **independent** origins agreeing within ±3 days.
-- **G3** — a lone RETAILER claim publishes after 7 consecutive unchanged runs.
+- **G1** — publish an OFFICIAL date, whatever anyone else says.
+- **G2** — else publish the date most **independent** origins agree on, within ±3 days.
+- **G3** — a RETAILER date, alone or breaking a tie, publishes once it has held for
+  7 calendar days.
 - **G4** — SPECULATIVE never publishes a date.
-- **G5** — two qualifying claims >3 days apart: hold the previous value, flag.
-- **G6** — a published date moving >14 days flags even on unanimous agreement.
+- **G5** — a tie between dates >3 days apart: keep the date already showing.
+- **G6** — a move of >14 days applies once it has stood for 3 days.
 - **G7** — absence changes nothing: the event keeps its date and status.
   Until 2026-12-30, 14 days of absence marked an upcoming event CANCELLED, which
   cancelled real releases whose official page simply hadn't changed. Site owner's
   rule: cancellation is never inferred, only taken from an official announcement.
+- **G8** — a lone prerelease date publishes at once if it matches the game's schedule.
 
 **Independence is by declared origin lineage** (`ORIGINS` in `lib/ingest/types.ts`,
 `derivesFrom`). Two origins where one derives from the other — or that share an
@@ -260,9 +282,9 @@ one field the index doesn't carry.
 
 Key facts: Scryfall carries `tcgplayer_id` = TCGCSV `groupId` — **372/372
 non-digital sets joined exactly**, which is what replaced fuzzy matching as the
-primary mechanism. A **90-day forward-window filter** is applied by every
-provider at parse time (`FORWARD_WINDOW_DAYS`) — this is what makes hard-delete
-retention safe rather than a churn loop.
+primary mechanism. A **cutoff filter** is applied by every
+provider at parse time (`cutoff.ts`), the same one the cleanup deletes by — this is
+what makes hard deletes safe rather than a churn loop.
 
 Skipped deliberately: **Lorcana** (dates only in per-product marketing prose
 across ~28 pages, and its "Everywhere" date disagrees with TCGplayer's shelf date

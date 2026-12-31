@@ -6,7 +6,7 @@ import { conditionalHeaders, decodeValidators, encodeValidators } from "@/lib/in
 // RSS/Atom first; some hosts serve feeds as plain XML or text.
 const FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5";
 
-// Longer, looser than ingest's 30-day hard-delete of past-due release events
+// Longer, looser than ingest's monthly hard-delete of old release events
 // (see lib/ingest/cleanup.ts) -- a news archive isn't a wrong ship date, so
 // there's no reason to purge it on the same clock.
 export const NEWS_RETENTION_DAYS = 90;

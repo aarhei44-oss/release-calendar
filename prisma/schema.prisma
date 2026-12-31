@@ -125,9 +125,8 @@ enum ProviderStatus {
   FAILED
 }
 
-/// Why a release event was routed to human review by the gate
-/// (lib/ingest/gate.ts). One per gate rule that can flag: G5 -> CONFLICT,
-/// G6 -> LARGE_SHIFT, plus two reserved for later phases.
+/// Why the gate (lib/ingest/gate.ts) logged a decision about an event: G5 ->
+/// CONFLICT, G6 -> LARGE_SHIFT. NEW_UNCORROBORATED and ANOMALY are never written.
 enum ReviewReason {
   CONFLICT
   LARGE_SHIFT
@@ -347,8 +346,8 @@ model SourceClaim {
   // deliberately NOT the same thing as `host` (two hosts can republish one
   // origin's data, which is exactly the correlation G2 must not be fooled by).
   origin                  String?
-  // The ingest run that produced this claim. Together with `origin` and
-  // `releaseEventId` this is the idempotency key that makes replay
+  // The ingest run that produced this claim. Together with `origin`,
+  // `releaseEventId` and `entry` this is the idempotency key that makes replay
   // convergent: re-running a stored run supersedes its own prior claims in
   // place instead of stacking a fresh duplicate every time (see
   // data/ingest/ingestRepo.ts's upsertIngestClaim). The event id stands in
@@ -386,7 +385,7 @@ model ScanRun {
   // Set when this run was created by lib/ingest/replay.ts's retryRun as a
   // re-fetch of another run's FAILED providers. Kept as a plain string rather
   // than a self-relation: it's provenance for the run history UI, and a
-  // self-relation would make the retention pass's deletes order-dependent.
+  // self-relation would make the monthly cleanup's deletes order-dependent.
   retryOfRunId String?
   createdAt  DateTime      @default(now())
   updatedAt  DateTime      @updatedAt
@@ -561,8 +560,7 @@ model ReviewItem {
   /// The competing claims, machine-readable -- enough to reconstruct the
   /// decision without re-reading the run's payloads.
   detail         Json
-  /// Human-readable prose. Null until a Reviewer is wired up in a later phase;
-  /// nothing should depend on it being present.
+  /// What was decided and why, in plain words. Null on rows from before the log existed.
   summary        String?
   resolvedAt     DateTime?
   resolvedNote   String?

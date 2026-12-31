@@ -16,8 +16,7 @@ import type { FetchContext, Provider } from "./types";
  *
  * One Piece's second origin, and its first OFFICIAL one. Until now the game had
  * tcgcsv alone, which means its dates could only publish through gate rule G3 --
- * a lone RETAILER claim that has reported the same date for seven consecutive
- * runs. A publisher stating its own street date satisfies G1 on the first run
+ * a lone RETAILER claim that has reported the same date for seven days. A publisher stating its own street date satisfies G1 on the first run
  * it is seen. This provider and its Gundam sibling are the first OFFICIAL-tier
  * origins in the pipeline, so they are also what turns G1 from an untested
  * branch into live code.

@@ -143,7 +143,7 @@ npm run test:e2e     # playwright (smoke e2e)
   decision on this (the prototype had one): this rewrite omits it entirely.
   The admin console (`/admin`) exposes purpose-built, `requireAdmin()`-gated
   actions for exactly what curators need -- toggling installs, managing
-  users, triggering scans/dedup -- rather than an unguarded passthrough to
+  users, triggering scans and the cleanup -- rather than an unguarded passthrough to
   arbitrary Prisma models.
 - **Every Server Action lives in one `actions.ts` per feature**
   (`app/calendar/actions.ts`, `app/subscriptions/actions.ts`,

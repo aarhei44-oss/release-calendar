@@ -62,7 +62,7 @@ export type ReplayResult = { scanRunId: string; totals: IngestTotals };
  * Re-runs Normalize -> Apply over a stored run.
  *
  * Convergent by construction: claims are keyed (scanRunId, origin,
- * releaseEventId), so a replay overwrites its own previous claims rather than
+ * releaseEventId, entry), so a replay overwrites its own previous claims rather than
  * stacking new ones, and every verdict is a pure function of that claim set.
  * Replaying the same run any number of times therefore lands in the same
  * database state as replaying it once.

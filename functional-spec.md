@@ -45,7 +45,7 @@ The rewrite preserves the proven product concept and UI patterns of the original
 - Google sign-in (NextAuth).
 - Comments on events (signed-in users; author or admin can delete).
 - Subscriptions to one or more TCG profile installs (signed-in users), with a "my subscriptions" upcoming view.
-- Admin console: manage profile packages/installs (enable/disable, seed), manage users (role, active flag), view scan/crawler run history and trigger dedup/data-quality actions.
+- Admin console: manage profile packages/installs (enable/disable, seed), manage users (role, active flag), view scan/crawler run history, suspected gaps and the log of what the system decided about doubtful dates.
 - Automated crawler/scraper subsystem that scans configured external sources per TCG profile, proposes/updates release events with source attribution and confidence, and records scan run history.
 - Self-hosted deployment via Docker Compose + Caddy reverse proxy.
 - Premium subscriptions via Stripe Checkout (monthly and annual recurring plans) with self-serve management via the Stripe Customer Portal; `isPremium` is synced from Stripe webhook events, with an admin override retained as a manual fallback.
@@ -77,7 +77,7 @@ The rewrite preserves the proven product concept and UI patterns of the original
 - UC-11: As an admin, I can trigger "enable & seed" for a profile install to bootstrap its product sets.
 - UC-12: As an admin, I can view and manage users: toggle admin role and active/disabled flag.
 - UC-13: As an admin, I can view scan run history (per install) including status, totals, and timestamps.
-- UC-14: As an admin, I can trigger a manual rescan for an install, and trigger a dedup pass over release events.
+- UC-14: As an admin, I can trigger a manual rescan for an install, and run the monthly cleanup early. Duplicate products are merged automatically.
 - UC-15: As an admin, every admin action above is denied (403) if attempted by a non-admin, including via direct API/action calls (not just hidden UI).
 
 ### 5.4 Automated Crawler
@@ -97,11 +97,13 @@ The rewrite preserves the proven product concept and UI patterns of the original
 ### 6.2 Confidence & Status
 - Each `ReleaseEvent` has a `status` (e.g., rumored, announced, confirmed, released, cancelled) and a `confidence` score.
 - Confidence and status are derived from the aggregate of associated `SourceClaim`s: higher-tier sources and more corroborating claims increase confidence.
-- Manual admin override (`isManualOverride` + `manualNotes`) always takes precedence over crawler-derived values.
+- Conflicting dates are settled by rule, never by a person: the official source wins, otherwise the date most independent sources agree on. Admins are told, not asked. A date pinned before this rule (`isManualOverride`) is released once the rules reach the same date.
+- `cancelled` is never inferred from a source going quiet; it needs an official announcement.
+- On the first run of each month, releases dated before the previous month are permanently deleted with everything attached to them.
 
 ### 6.3 Source Claims
 - Each `SourceClaim` has a `tier` (source trustworthiness class), a `disposition` (supports/contradicts/superseded), and a `confidenceWeight`.
-- Claims are immutable historical evidence; new information creates new claims rather than mutating old ones (an event's current date/status is derived, not hand-edited, except via explicit manual override).
+- Claims are immutable historical evidence; new information creates new claims rather than mutating old ones (an event's current date/status is derived, not hand-edited).
 
 ### 6.4 Deduplication
 - Within a single profile install, a product set is unique by its `code`. Release events are matched/deduped by product set + event type + date proximity to avoid duplicate calendar entries when multiple sources report the same release.

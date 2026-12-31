@@ -43,8 +43,8 @@ export async function upsertItems(sourceId: string, items: NewsItemInput[]) {
 
 /** Soft-archives items older than the retention window instead of deleting
  * them outright -- a news archive isn't a wrong ship date, so there's no
- * reason to force an irreversible purge the way ingest's 30-day release-event
- * retention does. Archived rows just stop showing up in every query below. */
+ * reason to force an irreversible purge the way ingest's monthly
+ * cleanup of old releases does. Archived rows just stop showing up in every query below. */
 export async function pruneOldItems(olderThanDays: number) {
   const cutoff = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000);
   return prisma.newsItem.updateMany({
