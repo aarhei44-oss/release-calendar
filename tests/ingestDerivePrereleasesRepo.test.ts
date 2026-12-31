@@ -54,7 +54,7 @@ function derivedRows() {
 }
 
 function derive() {
-  return derivePrereleaseEvents({ installIds: [installId], now: NOW }, ingestRepo);
+  return derivePrereleaseEvents({ installIds: [installId], now: NOW });
 }
 
 beforeEach(async () => {

@@ -92,8 +92,9 @@ export async function dispatchScanChangeNotifications(
   }
 
   for (const follower of eventFollowers) {
-    const eventChanges = changesByEvent.get(follower.eventId);
-    if (eventChanges) accumulate(acc, follower, eventChanges);
+    // Whoever follows an event that is new tonight followed the one it replaced: it isn't new to them.
+    const eventChanges = changesByEvent.get(follower.eventId)?.filter((change) => change.kind !== "created");
+    if (eventChanges?.length) accumulate(acc, follower, eventChanges);
     const own = personal.filter(({ userId, change }) => userId === follower.userId && change.eventId === follower.eventId);
     if (own.length > 0) accumulate(acc, follower, own.map(({ change }) => change));
   }

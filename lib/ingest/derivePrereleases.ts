@@ -1,5 +1,6 @@
 import type { Region, ReleaseStatus } from "@/app/generated/prisma/client";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
+import { replaceComputedPrerelease } from "@/data/ingest/mergeRepo";
 import { logEvent } from "@/lib/logger";
 import { isRecentEnough } from "./cutoff";
 import { GATE_THRESHOLDS } from "./gate";
@@ -36,13 +37,17 @@ import { datesAgreeWithin, isPastDate, type CandidateDate } from "./types";
  * that a set slipping a week must not silently unfollow everyone who was
  * following its prerelease.
  *
+ * The exception is a row whose place a stated prerelease takes. That one is
+ * merged into the stated event, so whoever followed it follows the event that is
+ * on the calendar, and hears if its date differs (lib/notifications/dateMoves.ts).
+ *
  * Reconciliation is stateless: the desired set is computed fresh from the
  * anchors each run and compared against what exists. There is no incremental
  * bookkeeping to drift, so a run that crashed halfway through leaves nothing to
  * repair -- the next run simply computes the same answer again.
  */
 
-/** The slice of ingestRepo this pass uses, narrowed so a test fake only has to provide these five. */
+/** The database access this pass uses, narrowed so a test fake only has to provide these six. */
 export type DerivePrereleaseDeps = Pick<
   typeof ingestRepo,
   | "getShelfAnchors"
@@ -50,12 +55,14 @@ export type DerivePrereleaseDeps = Pick<
   | "getDerivedPrereleaseEvents"
   | "upsertDerivedPrereleaseEvent"
   | "archiveDerivedPrereleaseEvent"
->;
+> & { replaceComputedPrerelease: typeof replaceComputedPrerelease };
+
+const DEFAULT_DEPS: DerivePrereleaseDeps = { ...ingestRepo, replaceComputedPrerelease };
 
 export type DerivePrereleaseResult = {
   /** Derived rows written this run, whether newly created, moved with their anchor, or un-archived. */
   written: number;
-  /** Derived rows archived because their anchor stopped qualifying. */
+  /** Derived rows taken off the calendar: their anchor stopped qualifying, or a source now states the prerelease. */
   retracted: number;
   errors: number;
 };
@@ -96,14 +103,10 @@ function rowKey(anchorEventId: string, slotKey: string): string {
   return `${anchorEventId}\0${slotKey}`;
 }
 
-export async function derivePrereleaseEvents(
-  params: { installIds: string[]; now: Date; scanRunId?: string },
-  deps: DerivePrereleaseDeps = ingestRepo,
-): Promise<DerivePrereleaseResult> {
-  const { installIds, now } = params;
-  const result: DerivePrereleaseResult = { written: 0, retracted: 0, errors: 0 };
-  if (installIds.length === 0) return result;
+type ExistingRow = Awaited<ReturnType<DerivePrereleaseDeps["getDerivedPrereleaseEvents"]>>[number];
 
+/** What the calendar should hold, from its current state: the rows to write, and the stated event that takes each other row's place, if one does. */
+async function planPrereleases(installIds: string[], now: Date, deps: DerivePrereleaseDeps) {
   const [anchors, sourced, existing] = await Promise.all([
     deps.getShelfAnchors(installIds),
     deps.getSourcedPrereleaseDates(installIds),
@@ -111,34 +114,35 @@ export async function derivePrereleaseEvents(
   ]);
 
   // Prerelease dates a real source already publishes, per (productSet, region).
-  const sourcedByScope = new Map<string, CandidateDate[]>();
+  const sourcedByScope = new Map<string, { id: string; date: CandidateDate }[]>();
   for (const event of sourced) {
     const key = `${event.productSetId}\0${event.region}`;
-    const dates = sourcedByScope.get(key) ?? [];
-    dates.push(event.date);
-    sourcedByScope.set(key, dates);
+    sourcedByScope.set(key, [...(sourcedByScope.get(key) ?? []), event]);
   }
 
   const existingKeys = new Set(existing.map((row) => rowKey(row.derivedFromEventId, row.derivedSlot ?? "")));
   const desired = new Map<string, DesiredRow>();
+  /** The stated event covering each slot the schedule calls for. */
+  const statedBySlot = new Map<string, string>();
   for (const anchor of anchors) {
     if (!QUALIFYING_ANCHOR_STATUSES.has(anchor.status)) continue;
     const schedule = prereleaseScheduleFor(anchor.game);
     if (!schedule) continue;
 
     const occurrences = prereleaseOccurrencesFor(anchor.game, anchor.date, anchor.product);
-    const sourcedDates = sourcedByScope.get(`${anchor.productSetId}\0${anchor.region}`) ?? [];
+    const stated = sourcedByScope.get(`${anchor.productSetId}\0${anchor.region}`) ?? [];
 
     for (const occurrence of occurrences) {
+      const key = rowKey(anchor.id, occurrence.slotKey);
       // A real source already covers this occurrence. Stand down rather than
       // put a second, computed prerelease card a few days from a stated one --
       // to a reader those are two events, and only one of them is real.
-      const alreadySourced = sourcedDates.some((date) =>
-        datesAgreeWithin(date, occurrence.date, GATE_THRESHOLDS.agreementDays),
-      );
-      if (alreadySourced) continue;
+      const covering = stated.find((event) => agrees(event.date, occurrence.date));
+      if (covering) {
+        statedBySlot.set(key, covering.id);
+        continue;
+      }
 
-      const key = rowKey(anchor.id, occurrence.slotKey);
       // A release early in a month outlives its prerelease by one cleanup, and
       // must not bring it back. A row still here is left for the cleanup, not
       // retracted: hiding it would be neither kept nor deleted.
@@ -162,6 +166,80 @@ export async function derivePrereleaseEvents(
       });
     }
   }
+
+  /**
+   * The stated event that is this unwanted row's prerelease: it covers the row's
+   * slot, or has about the row's own date, or is the only one there can be
+   * because the game holds one per release. Otherwise null: with two weekends,
+   * the other weekend's event is not this one.
+   */
+  const replacementFor = (row: ExistingRow): string | null => {
+    const key = rowKey(row.derivedFromEventId, row.derivedSlot ?? "");
+    if (desired.has(key)) return null;
+    const covering = statedBySlot.get(key);
+    if (covering) return covering;
+    const stated = sourcedByScope.get(`${row.productSetId}\0${row.region}`) ?? [];
+    const near = stated.find((event) => agrees(event.date, row.date));
+    if (near) return near.id;
+    return stated.length === 1 && prereleaseScheduleFor(row.game)?.slots.length === 1 ? stated[0].id : null;
+  };
+  return { desired, existing, replacementFor };
+}
+
+function agrees(a: CandidateDate, b: CandidateDate): boolean {
+  return datesAgreeWithin(a, b, GATE_THRESHOLDS.agreementDays);
+}
+
+/**
+ * Moves whatever is attached to computed prereleases that are already hidden to
+ * the stated events that replaced them. A live run calls it before noting what
+ * followers were shown, so that nobody is told of a change that is not this
+ * run's. Returns the number of errors.
+ */
+export async function replaceHiddenPrereleases(
+  params: { installIds: string[]; now: Date; scanRunId?: string },
+  deps: DerivePrereleaseDeps = DEFAULT_DEPS,
+): Promise<number> {
+  const { existing, replacementFor } = await planPrereleases(params.installIds, params.now, deps);
+  let errors = 0;
+  for (const row of existing) {
+    const statedId = row.archivedAt !== null ? replacementFor(row) : null;
+    if (statedId && !(await replaceRow(row.id, statedId, params, deps))) errors += 1;
+  }
+  return errors;
+}
+
+/** False, and logged, if it failed. The row is then as it was, for the next run to try again. */
+async function replaceRow(
+  rowId: string,
+  statedId: string,
+  { now, scanRunId }: { now: Date; scanRunId?: string },
+  deps: DerivePrereleaseDeps,
+): Promise<boolean> {
+  try {
+    await deps.replaceComputedPrerelease(rowId, statedId, now);
+    return true;
+  } catch (error) {
+    logEvent({
+      action: "ingest.replacePrerelease",
+      scanRunId,
+      releaseEventId: rowId,
+      statedEventId: statedId,
+      outcome: "error",
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+export async function derivePrereleaseEvents(
+  params: { installIds: string[]; now: Date; scanRunId?: string },
+  deps: DerivePrereleaseDeps = DEFAULT_DEPS,
+): Promise<DerivePrereleaseResult> {
+  const { installIds, now } = params;
+  const result: DerivePrereleaseResult = { written: 0, retracted: 0, errors: 0 };
+  if (installIds.length === 0) return result;
+  const { desired, existing, replacementFor } = await planPrereleases(installIds, now, deps);
 
   // ---- Forward: write every row the schedules currently call for. ----
   for (const row of desired.values()) {
@@ -194,10 +272,16 @@ export async function derivePrereleaseEvents(
 
   // ---- Backward: retract what the schedules no longer call for. ----
   // Covers every way an anchor can stop qualifying at once -- deleted,
-  // archived, un-confirmed, its date gone vague, its game's schedule changed,
-  // or a real source having since published the date -- because "not in the
-  // desired set" is the union of all of them and needs no separate branch.
+  // archived, un-confirmed, its date gone vague, its game's schedule changed --
+  // because "not in the desired set" is the union of all of them. Only a row
+  // that a stated event replaces, hidden or not, is merged instead of archived.
   for (const row of existing) {
+    const statedId = replacementFor(row);
+    if (statedId) {
+      if (!(await replaceRow(row.id, statedId, params, deps))) result.errors += 1;
+      else if (row.archivedAt === null) result.retracted += 1;
+      continue;
+    }
     if (row.archivedAt !== null) continue;
     if (desired.has(rowKey(row.derivedFromEventId, row.derivedSlot ?? ""))) continue;
     try {

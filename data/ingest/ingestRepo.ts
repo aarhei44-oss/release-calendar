@@ -1163,11 +1163,13 @@ export async function getDerivedPrereleaseEvents(installIds: string[]) {
       windowGranularity: true,
       windowStart: true,
       windowEnd: true,
+      productSet: { select: { install: { select: { package: { select: { slug: true } } } } } },
     },
   });
   return events.map((event) => ({
     id: event.id,
     productSetId: event.productSetId,
+    game: event.productSet.install.package.slug,
     region: event.region,
     status: event.status,
     archivedAt: event.archivedAt,

@@ -3,7 +3,7 @@ import { rememberForAllPins } from "@/data/ingest/cleanupRepo";
 import { mergeDateNotices } from "@/data/notifications/dateNoticesRepo";
 import { prisma } from "@/lib/prisma";
 
-/** Database access for merging duplicate products. What to merge, and which event becomes which, is decided in lib/ingest/merge.ts. */
+/** Database access for merging duplicate products and events. What to merge, and which event becomes which, is decided in lib/ingest/merge.ts. */
 
 const MERGE_EVENT_SELECT = {
   id: true,
@@ -117,6 +117,37 @@ export async function mergeProducts(params: {
         },
       });
       await rememberForAllPins(tx, survivorId, now);
+    },
+    { timeout: MERGE_TIMEOUT_MS },
+  );
+}
+
+/**
+ * Merges a computed prerelease into the event a source states for it, all or
+ * nothing. Which one replaces which is decided in lib/ingest/derivePrereleases.ts.
+ */
+export async function replaceComputedPrerelease(computedId: string, statedId: string, now: Date): Promise<void> {
+  await prisma.$transaction(
+    async (tx) => {
+      // Unlike two copies of a product, these were rarely on the calendar together,
+      // so having hidden the computed one is not a choice for the stated one. It
+      // stays hidden, unless that person has done something with the stated event.
+      const active = { some: { releaseEventId: statedId } };
+      const hiddenBy = await tx.eventDismissal.findMany({
+        where: {
+          releaseEventId: computedId,
+          user: {
+            eventDismissals: { none: { releaseEventId: statedId } },
+            NOT: { OR: [{ eventFollows: active }, { eventPersonalNotes: active }, { eventReactions: active }] },
+          },
+        },
+      });
+      await mergeEvents(tx, { keepId: statedId, dropId: computedId, takeState: false }, now);
+      for (const { userId, createdAt } of hiddenBy) {
+        await tx.eventDismissal.create({
+          data: { userId, releaseEventId: statedId, createdAt, movedFromReleaseEventId: computedId },
+        });
+      }
     },
     { timeout: MERGE_TIMEOUT_MS },
   );

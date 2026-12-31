@@ -108,7 +108,7 @@ async function replayLocked(run: StoredRun, options: ReplayOptions): Promise<Rep
   // releasedEvents is dropped for the same reason: a replay must not re-announce
   // a release. Nor does it tell followers about a moved date.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- destructured purely to drop it, see comment above
-  const { diffChanges: _diffChanges, releasedEvents: _releasedEvents, ...stageTotals } = await runStagesFromPayloads({
+  const { diffChanges: _diffChanges, releasedEvents: _releasedEvents, repairedEventIds: _repaired, ...stageTotals } = await runStagesFromPayloads({
     scanRunId: runId,
     now,
     installs,

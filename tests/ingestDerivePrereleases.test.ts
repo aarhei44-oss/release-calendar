@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { derivePrereleaseEvents, type DerivePrereleaseDeps } from "@/lib/ingest/derivePrereleases";
+import { derivePrereleaseEvents, replaceHiddenPrereleases, type DerivePrereleaseDeps } from "@/lib/ingest/derivePrereleases";
 import type { CandidateDate } from "@/lib/ingest/types";
 
 /**
@@ -8,7 +8,7 @@ import type { CandidateDate } from "@/lib/ingest/types";
  * *convergence*: for a given set of anchors the pass must always leave the same
  * rows in place, whatever it did last run.
  *
- * Tested against a hand-written fake of the five repo functions it uses (the
+ * Tested against a hand-written fake of the six repo functions it uses (the
  * same seam apply.ts uses), so every case here is a pure statement about the
  * reconciliation rather than about Prisma.
  */
@@ -58,6 +58,7 @@ function derivedRow(overrides: Partial<Derived> = {}): Derived {
   return {
     id: "derived-1",
     productSetId: "set-1",
+    game: "magic-the-gathering",
     region: "GLOBAL",
     status: "CONFIRMED",
     archivedAt: null,
@@ -68,13 +69,13 @@ function derivedRow(overrides: Partial<Derived> = {}): Derived {
   };
 }
 
-type Recorded = { upserts: Upsert[]; archived: Array<{ id: string; now: Date }> };
+type Recorded = { upserts: Upsert[]; archived: Array<{ id: string; now: Date }>; replaced: [computed: string, stated: string][] };
 
 function fakeDeps(state: { anchors?: Anchor[]; sourced?: Sourced[]; derived?: Derived[]; failUpsert?: boolean }): {
   deps: DerivePrereleaseDeps;
   recorded: Recorded;
 } {
-  const recorded: Recorded = { upserts: [], archived: [] };
+  const recorded: Recorded = { upserts: [], archived: [], replaced: [] };
   const deps = {
     getShelfAnchors: async () => state.anchors ?? [],
     getSourcedPrereleaseDates: async () => state.sourced ?? [],
@@ -87,6 +88,9 @@ function fakeDeps(state: { anchors?: Anchor[]; sourced?: Sourced[]; derived?: De
     archiveDerivedPrereleaseEvent: async (id: string, now: Date) => {
       recorded.archived.push({ id, now });
       return {} as never;
+    },
+    replaceComputedPrerelease: async (computedId: string, statedId: string) => {
+      recorded.replaced.push([computedId, statedId]);
     },
   } as unknown as DerivePrereleaseDeps;
   return { deps, recorded };
@@ -243,7 +247,7 @@ describe("standing aside for a real source", () => {
     expect(recorded.upserts[0].region).toBe("JP");
   });
 
-  it("retracts a derived row once a source starts publishing that date", async () => {
+  it("merges a derived row into the stated event once a source starts publishing that date", async () => {
     const { deps, recorded } = fakeDeps({
       anchors: [anchor()],
       sourced: [{ id: "s", productSetId: "set-1", region: "GLOBAL", date: exact("2026-07-17T00:00:00.000Z") }],
@@ -251,7 +255,44 @@ describe("standing aside for a real source", () => {
     });
     const result = await derivePrereleaseEvents({ installIds: INSTALLS, now: NOW }, deps);
     expect(result.retracted).toBe(1);
-    expect(recorded.archived).toEqual([{ id: "derived-1", now: NOW }]);
+    expect(recorded.replaced).toEqual([["derived-1", "s"]]);
+    expect(recorded.archived).toEqual([]);
+  });
+
+  describe("which stated event takes an unwanted row's place", () => {
+    const stated = (day: string, id = "s"): Sourced => ({ id, productSetId: "set-1", region: "GLOBAL", date: exact(`${day}T00:00:00.000Z`) });
+    const replacedIn = async (state: Parameters<typeof fakeDeps>[0]) => {
+      const { deps, recorded } = fakeDeps(state);
+      await derivePrereleaseEvents({ installIds: INSTALLS, now: NOW }, deps);
+      return recorded.replaced;
+    };
+
+    it("one near the row's own date, or any at all in a game with one prerelease per release", async () => {
+      // The shelf date is gone, so no slot is there to compare with.
+      expect(await replacedIn({ sourced: [stated("2026-07-19")], derived: [derivedRow()] })).toEqual([["derived-1", "s"]]);
+      expect(await replacedIn({ sourced: [stated("2026-06-26")], derived: [derivedRow()] })).toEqual([["derived-1", "s"]]);
+    });
+
+    it("never the other weekend's in a game with two", async () => {
+      const second = { game: "pokemon-tcg", derivedSlot: "saturday-2", date: exact("2026-07-11T00:00:00.000Z") };
+      expect(await replacedIn({ sourced: [stated("2026-07-18")], derived: [derivedRow(second)] })).toEqual([]);
+      expect(await replacedIn({ sourced: [stated("2026-07-11")], derived: [derivedRow(second)] })).toEqual([["derived-1", "s"]]);
+    });
+
+    it("never one of another region, nor while the schedule still wants the row", async () => {
+      expect(await replacedIn({ sourced: [{ ...stated("2026-07-17"), region: "JP" }], derived: [derivedRow()] })).toEqual([]);
+      expect(await replacedIn({ anchors: [anchor()], sourced: [stated("2026-06-26")], derived: [derivedRow()] })).toEqual([]);
+    });
+
+    it("also for rows hidden long ago, which are the only ones replaceHiddenPrereleases touches", async () => {
+      const hidden = derivedRow({ id: "hidden", archivedAt: new Date("2026-05-01T00:00:00.000Z") });
+      const state = { anchors: [anchor()], sourced: [stated("2026-07-17")] };
+      expect(await replacedIn({ ...state, derived: [hidden] })).toEqual([["hidden", "s"]]);
+
+      const { deps, recorded } = fakeDeps({ ...state, derived: [derivedRow({ derivedSlot: "old" }), hidden] });
+      expect(await replaceHiddenPrereleases({ installIds: INSTALLS, now: NOW }, deps)).toBe(0);
+      expect(recorded).toEqual({ upserts: [], archived: [], replaced: [["hidden", "s"]] });
+    });
   });
 });
 

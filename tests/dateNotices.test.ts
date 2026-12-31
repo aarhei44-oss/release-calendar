@@ -85,6 +85,13 @@ describe("findDateMoves", () => {
     expect(find([follow({ hidden: true })], [moved])).toHaveLength(1);
   });
 
+  it("ignores an event whose wrong cancellation was repaired, even for whoever followed the one it replaced", () => {
+    const after = follow({ eventId: "stated", date: exact("2027-02-06") });
+    const moves = (repaired: string[]) => findDateMoves([follow()], [after], new Map([["e", "stated"]]), new Set(repaired));
+    expect(moves([])).toHaveLength(1);
+    expect(moves(["stated"])).toEqual([]);
+  });
+
   it("follows a merge, comparing the surviving event with itself for whoever followed both", () => {
     const old = follow({ eventId: "gone", date: exact("2027-02-12") });
     const kept = follow({ eventId: "kept", date: exact("2027-01-01") });
@@ -490,6 +497,176 @@ describe("a merge", () => {
     await runNight();
     for (const id of [gone.id, kept.id, first.id]) expect((await getEventDetail(id))?.id).toBe(first.id);
     expect(await getEventDetail("never-was")).toBeNull();
+  });
+});
+
+describe("a source starts stating a prerelease that was computed", () => {
+  /** One night of the shelf date, plus the prerelease date if the source gives one. */
+  const night = (prerelease?: string) => ({
+    "bandai-official": [
+      { id: "Azure", code: "OP-77", date: "2027-02-05" },
+      ...(prerelease ? [{ id: "Azure", code: "OP-77", date: prerelease, type: "PRERELEASE" as const }] : []),
+    ],
+  });
+  const statedEvent = () => theEvent({ type: "PRERELEASE", derivedFromEventId: null });
+  const computedRows = () =>
+    prisma.releaseEvent.count({ where: { productSet: { tcgProfileInstallId: installId }, derivedFromEventId: { not: null } } });
+  const isFollowing = async (userId: string, releaseEventId: string) =>
+    (await prisma.eventFollow.count({ where: { userId, releaseEventId } })) === 1;
+
+  /** The computed prerelease, on Jan 29, followed by Ann. */
+  async function followComputed() {
+    await runNight(night());
+    const computed = await theEvent({ type: "PRERELEASE" });
+    await follow(users.ann, computed.id);
+    send.email.mockClear();
+    return computed;
+  }
+
+  it("on another date: followers move to the stated event and are told once", async () => {
+    const computed = await followComputed();
+    await runNight(night("2027-01-30"));
+
+    const stated = await statedEvent();
+    expect(await computedRows()).toBe(0);
+    expect(await isFollowing(users.ann, stated.id)).toBe(true);
+    expect(mailsTo("ann").map((mail) => mail.map((change) => change.kind))).toEqual([["date_changed"]]);
+    // To a subscriber the stated event is simply new.
+    expect(mailsTo("sub").flat().map((change) => change.kind)).toEqual(["created"]);
+    expect(await visit()).toEqual(["Azure (Prerelease): Jan 29, 2027 > Jan 30, 2027"]);
+    signIn(null);
+    expect((await getEventDetail(computed.id))?.id).toBe(stated.id);
+
+    await runNight(night("2027-01-30"));
+    expect(await visit()).toEqual([]);
+    expect(mailsTo("ann")).toHaveLength(1);
+  });
+
+  it("on the same date: followers move and are not told", async () => {
+    await followComputed();
+    await runNight(night("2027-01-29"));
+    expect(await isFollowing(users.ann, (await statedEvent()).id)).toBe(true);
+    expect(await stored()).toEqual([]);
+    expect(mailsTo("ann")).toEqual([]);
+  });
+
+  it("carries an unseen notice along, and drops it if the stated date is the one first shown", async () => {
+    const computed = await followComputed();
+    const notice = (oldDay: string) => ({
+      oldDate: { kind: "EXACT", date: `${oldDay}T00:00:00.000Z` },
+      newDate: { kind: "EXACT", date: "2027-01-29T00:00:00.000Z" },
+      createdAt: new Date(clock),
+    });
+    await follow(users.bob, computed.id);
+    await prisma.dateNotice.create({ data: { userId: users.ann, releaseEventId: computed.id, ...notice("2027-01-22") } });
+    await prisma.dateNotice.create({ data: { userId: users.bob, releaseEventId: computed.id, ...notice("2027-01-30") } });
+    await runNight(night("2027-01-30"));
+    expect(await stored(users.ann)).toEqual([["2027-01-22", "2027-01-30", false]]);
+    expect(await stored(users.bob)).toEqual([]);
+  });
+
+  it("carries comments, notes, reactions and dismissals, losing none where both events have one", async () => {
+    const computed = await followComputed();
+    // The stated event is already known, but has no date yet.
+    const stated = await prisma.releaseEvent.create({ data: { productSetId: computed.productSetId, type: "PRERELEASE", dateType: "TBD" } });
+    const on = (event: { id: string }, user: keyof typeof users) => ({ userId: users[user], releaseEventId: event.id });
+    await prisma.userNote.create({ data: { releaseEventId: computed.id, userId: users.ann, content: "See you there" } });
+    await prisma.eventPersonalNote.create({ data: { ...on(computed, "ann"), content: "Seat booked" } });
+    await prisma.eventPersonalNote.create({ data: { ...on(stated, "ann"), content: "Bring sleeves" } });
+    await prisma.eventReaction.create({ data: { ...on(computed, "bob"), emoji: "🔥" } });
+    await follow(users.ann, stated.id);
+    // Sub hid the computed one. So did Free, who follows the stated one.
+    await prisma.eventDismissal.create({ data: on(computed, "sub") });
+    await prisma.eventDismissal.create({ data: on(computed, "free") });
+    await follow(users.free, stated.id);
+
+    await runNight(night("2027-01-29"));
+    const where = { releaseEventId: stated.id };
+    expect((await prisma.userNote.findMany({ where })).map((note) => note.content)).toEqual(["See you there"]);
+    expect((await prisma.eventPersonalNote.findMany({ where })).map((note) => note.content)).toEqual(["Bring sleeves\n\nSeat booked"]);
+    expect((await prisma.eventReaction.findMany({ where })).map((reaction) => reaction.userId)).toEqual([users.bob]);
+    expect((await prisma.eventDismissal.findMany({ where })).map((row) => row.userId)).toEqual([users.sub]);
+    expect(await prisma.eventFollow.count({ where })).toBe(2);
+    expect(await computedRows()).toBe(0);
+  });
+
+  it("moves everything or nothing: after a failure the follow is still there, and the next run finishes", async () => {
+    const computed = await followComputed();
+    const create = `CREATE TRIGGER "notice_test_block" BEFORE INSERT ON "MergedEvent" BEGIN SELECT RAISE(ABORT, 'blocked'); END`;
+    await prisma.$executeRawUnsafe(create);
+    try {
+      await runNight(night("2027-01-30"));
+    } finally {
+      await prisma.$executeRawUnsafe(`DROP TRIGGER "notice_test_block"`);
+    }
+    expect(await isFollowing(users.ann, computed.id)).toBe(true);
+    expect(await stored()).toEqual([]);
+
+    await runNight();
+    expect(await isFollowing(users.ann, (await statedEvent()).id)).toBe(true);
+    expect(await stored()).toEqual([["2027-01-29", "2027-01-30", false]]);
+  });
+
+  it("frees followers left on a hidden one by an earlier version, without telling them of old changes", async () => {
+    const computed = await followComputed();
+    await prisma.releaseEvent.update({ where: { id: computed.id }, data: { archivedAt: new Date(clock) } });
+    await prisma.releaseEvent.create({
+      data: { productSetId: computed.productSetId, type: "PRERELEASE", status: "ANNOUNCED", ...toEventDateColumns(exact("2027-01-30")) },
+    });
+    await runNight();
+    expect(await isFollowing(users.ann, (await statedEvent()).id)).toBe(true);
+    expect(await computedRows()).toBe(0);
+    expect(await stored()).toEqual([]);
+    expect(mailsTo("ann")).toEqual([]);
+
+    // A change from then on is news again.
+    await runNight(night("2027-01-28"));
+    expect(await stored()).toEqual([["2027-01-30", "2027-01-28", false]]);
+  });
+
+  it("but tells whoever follows one that was hidden for another reason, if it is replaced tonight", async () => {
+    const computed = await followComputed();
+    // Its release lost its date, so the prerelease was taken off.
+    await prisma.releaseEvent.updateMany({ where: { id: computed.derivedFromEventId! }, data: { ...toEventDateColumns(TBD), status: "RUMORED" } });
+    await prisma.releaseEvent.update({ where: { id: computed.id }, data: { archivedAt: new Date(clock) } });
+    await runNight(night("2027-01-30"));
+    expect(await visit()).toEqual(["Azure (Prerelease): Jan 29, 2027 > Jan 30, 2027"]);
+  });
+
+  it("in a replay or a retry: followers move without being told, then or by the next run", async () => {
+    await followComputed();
+    const runId = await runNight(night());
+    await prisma.rawPayload.updateMany({
+      where: { scanRunId: runId, providerKey: providers[0].key },
+      data: packPayloadBody(night("2027-01-30")["bandai-official"]),
+    });
+    await replayRun(runId, { now: new Date(clock) });
+    expect(await isFollowing(users.ann, (await statedEvent()).id)).toBe(true);
+    await runNight();
+    expect(await stored()).toEqual([]);
+
+    await clearRuns();
+    await followComputed();
+    const failed = await runNight({ "bandai-official": "DOWN" });
+    pages = night("2027-01-30");
+    await retryRun(failed, { now: new Date(clock) });
+    expect(await isFollowing(users.ann, (await statedEvent()).id)).toBe(true);
+    await runNight();
+    expect(await stored()).toEqual([]);
+    expect(mailsTo("ann")).toEqual([]);
+  });
+
+  it("while repairing the stated event's wrong cancellation: followers move without being told", async () => {
+    const computed = await followComputed();
+    await prisma.releaseEvent.create({
+      data: { productSetId: computed.productSetId, type: "PRERELEASE", status: "CANCELLED", ...toEventDateColumns(exact("2027-01-20")) },
+    });
+    await runNight(night("2027-01-30"));
+    const stated = await statedEvent();
+    expect(stated.status).not.toBe("CANCELLED");
+    expect(await isFollowing(users.ann, stated.id)).toBe(true);
+    expect(await stored()).toEqual([]);
+    expect(mailsTo("ann")).toEqual([]);
   });
 });
 

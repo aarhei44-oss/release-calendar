@@ -19,7 +19,7 @@ import { buildStandingClaims, type OriginReads } from "./claims";
 import { findReturning, runMonthlyCleanup } from "./cleanup";
 import { isRecentEnough } from "./cutoff";
 import { countProducts, runCoverageChecks } from "./coverage";
-import { derivePrereleaseEvents } from "./derivePrereleases";
+import { derivePrereleaseEvents, replaceHiddenPrereleases } from "./derivePrereleases";
 import { evaluateGate } from "./gate";
 import { collectAmbiguousCodes, collectListedIds, normalizeSetCode, resolveSetIdentity } from "./identity";
 import { mergeDuplicateProducts } from "./merge";
@@ -244,13 +244,19 @@ async function executeIngest(
     // Before anything is fetched, and for every game whatever this run's scope.
     await runMonthlyCleanup({ now });
 
-    // After the cleanup, before anything can move a date.
+    const installs = await ingestRepo.getInstallsForScan(scopeType, scopeId);
+    const installIds = installs.map((install) => install.id);
+    totals.errors += await replaceHiddenPrereleases({ installIds, now, scanRunId }).catch((error) => {
+      logFailure("ingest.replaceHiddenPrereleases", scanRunId, error);
+      return 1;
+    });
+
+    // After those, before anything can move a date.
     followed = await listFollowedDates().catch((error) => {
       logFailure("ingest.listFollowedDates", scanRunId, error);
       return null;
     });
 
-    const installs = await ingestRepo.getInstallsForScan(scopeType, scopeId);
     const games = installs.map((install) => install.package.slug);
     const providers = providersForGames(games);
 
@@ -262,12 +268,13 @@ async function executeIngest(
     });
 
     // ---- Stages 2-6, from what Fetch wrote down. ----
-    const { diffChanges, releasedEvents, ...stageTotals } = await runStagesFromPayloads({ scanRunId, now, installs });
+    const { diffChanges, releasedEvents, repairedEventIds, ...stageTotals } = await runStagesFromPayloads({ scanRunId, now, installs });
     Object.assign(totals, stageTotals, {
       providersFetched: totals.providersFetched,
       providersFailed: totals.providersFailed,
+      errors: totals.errors + stageTotals.errors,
     });
-    const dateMoves = await noticeDateMoves(scanRunId, followed, now);
+    const dateMoves = await noticeDateMoves(scanRunId, followed, now, repairedEventIds);
     followed = null;
 
     // A run where some providers failed is a *partial*, not a failure: the
@@ -336,9 +343,14 @@ function logFailure(action: string, scanRunId: string, error: unknown): void {
 }
 
 /** Stores a notice for each follower whose event moved. Never throws, for the same reason the alert passes don't. */
-async function noticeDateMoves(scanRunId: string, before: FollowedDate[] | null, now: Date): Promise<PersonalChange[]> {
+async function noticeDateMoves(
+  scanRunId: string,
+  before: FollowedDate[] | null,
+  now: Date,
+  repairedEventIds?: ReadonlySet<string>,
+): Promise<PersonalChange[]> {
   if (!before || before.length === 0) return [];
-  return recordDateMoves(before, now).catch((error) => {
+  return recordDateMoves(before, now, repairedEventIds).catch((error) => {
     logFailure("ingest.recordDateMoves", scanRunId, error);
     return [];
   });
@@ -454,7 +466,7 @@ export async function runStagesFromPayloads(params: {
   installs: InstallForScan[];
   /** Narrows which providers' payloads are read (replayRun's `providers` option). */
   providerKeys?: string[];
-}): Promise<StageTotals & { diffChanges: RunDiffChange[]; releasedEvents: ReleasedEvent[] }> {
+}): Promise<StageTotals & { diffChanges: RunDiffChange[]; releasedEvents: ReleasedEvent[]; repairedEventIds: ReadonlySet<string> }> {
   const { scanRunId, now, installs } = params;
   const totals: StageTotals = {
     candidates: 0,
@@ -793,6 +805,7 @@ export async function runStagesFromPayloads(params: {
     ...totals,
     diffChanges: applied.diff.changes,
     releasedEvents: lifecycle.released.filter((event) => !repaired.has(event.id)),
+    repairedEventIds: repaired,
   };
 }
 

@@ -18,6 +18,7 @@ export function findDateMoves(
   before: FollowedDate[],
   after: FollowedDate[],
   mergedInto: ReadonlyMap<string, string>,
+  repairedEventIds: ReadonlySet<string> = new Set(),
 ): DateMove[] {
   const shown = new Map<string, FollowedDate>();
   for (const follow of before) {
@@ -30,7 +31,7 @@ export function findDateMoves(
     const old = shown.get(`${userId}\0${eventId}`);
     if (!old || hidden || isSameDate(old.date, date)) return [];
     // Undoing a wrong cancellation is not news, whatever else it corrects.
-    if (old.status === "CANCELLED") return [];
+    if (old.status === "CANCELLED" || repairedEventIds.has(eventId)) return [];
     return [{ userId, eventId, from: old.date, to: date }];
   });
 }
@@ -40,9 +41,13 @@ export function describeDate(date: CandidateDate | null): string {
 }
 
 /** Stores a notice for everyone whose followed event moved since `before`, and returns the alerts to send about it. */
-export async function recordDateMoves(before: FollowedDate[], now: Date): Promise<PersonalChange[]> {
+export async function recordDateMoves(
+  before: FollowedDate[],
+  now: Date,
+  repairedEventIds?: ReadonlySet<string>,
+): Promise<PersonalChange[]> {
   const after = await dateNoticesRepo.listFollowedDates();
-  const moves = findDateMoves(before, after, await dateNoticesRepo.listMergedEvents());
+  const moves = findDateMoves(before, after, await dateNoticesRepo.listMergedEvents(), repairedEventIds);
   await dateNoticesRepo.saveDateMoves(moves, now);
 
   const names = await dateNoticesRepo.listEventNames([...new Set(moves.map((move) => move.eventId))]);
