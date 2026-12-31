@@ -48,7 +48,7 @@ jobs:
       - name: Pull and restart on the droplet
         uses: appleboy/ssh-action@v1
         with:
-          host: 137.184.119.101
-          username: root
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           script: /root/deploy.sh
