@@ -256,6 +256,35 @@ describe("dispatchScanChangeNotifications", () => {
   });
 });
 
+describe("changes for one follower only", () => {
+  it("go to that follower alone, in the same message as everything else", async () => {
+    getSubscribersForInstalls.mockResolvedValue([subscriber({ userId: "follower-1", email: "follower@example.com" })]);
+    getFollowersForEvents.mockResolvedValue([follower(), follower({ userId: "follower-2", email: "other@example.com" })]);
+    const { dispatchScanChangeNotifications } = await import("@/lib/notifications/dispatch");
+    const shared = change();
+    const own = change({ kind: "date_changed", previousDate: "a", date: "b" });
+    const others = change({ kind: "date_changed", previousDate: "c", date: "b" });
+
+    await dispatchScanChangeNotifications([shared], [
+      { userId: "follower-1", change: own },
+      { userId: "follower-2", change: others },
+    ]);
+
+    expect(sendEmailAlert.mock.calls).toEqual([
+      ["follower@example.com", [shared, own]],
+      ["other@example.com", [shared, others]],
+    ]);
+  });
+
+  it("are sent when there is nothing else to say", async () => {
+    getFollowersForEvents.mockResolvedValue([follower()]);
+    const { dispatchScanChangeNotifications } = await import("@/lib/notifications/dispatch");
+    const own = change({ kind: "date_changed", date: "b" });
+    await dispatchScanChangeNotifications([], [{ userId: "follower-1", change: own }]);
+    expect(sendEmailAlert).toHaveBeenCalledWith("follower@example.com", [own]);
+  });
+});
+
 describe("dispatchAdminAlarm", () => {
   it("does nothing when there are no active admins", async () => {
     getAdminAlertRecipients.mockResolvedValue([]);

@@ -1,4 +1,5 @@
 import type { CalendarEvent } from "@/data/calendar/calendarRepo";
+import type { EventDateColumns } from "@/lib/ingest/types";
 
 /**
  * ProductSet.imageUrl is premium-only (see EventDrawer). Any CalendarEvent[]
@@ -80,7 +81,7 @@ const YEAR_FORMATTER = new Intl.DateTimeFormat("en-US", { year: "numeric", timeZ
  * Intl.DateTimeFormat above, since a quarter number isn't something that API
  * derives for us.
  */
-function formatWindow(event: CalendarEvent): string {
+function formatWindow(event: EventDateColumns): string {
   if (!event.windowStart) return "Date unconfirmed";
   switch (event.windowGranularity) {
     case "YEAR":
@@ -95,7 +96,7 @@ function formatWindow(event: CalendarEvent): string {
   }
 }
 
-export function formatEventDate(event: CalendarEvent): string {
+export function formatEventDate(event: EventDateColumns): string {
   switch (event.dateType) {
     case "EXACT":
       return event.dateExact ? DATE_FORMATTER.format(event.dateExact) : "Date unconfirmed";

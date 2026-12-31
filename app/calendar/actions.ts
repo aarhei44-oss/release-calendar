@@ -28,6 +28,9 @@ import {
   clearEventReaction as repoClearEventReaction,
   getEventReactionSummary as repoGetEventReactionSummary,
 } from "@/data/events/eventPersonalizationRepo";
+import { listUnseenNotices, markNoticesDisplayed, MAX_NOTICES_SHOWN } from "@/data/notifications/dateNoticesRepo";
+import { describeDate } from "@/lib/notifications/dateMoves";
+import { eventFullTitle } from "./mapEvents";
 import { requireUser, requirePremium, ForbiddenError } from "@/lib/authGuards";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { withActionLogging } from "@/lib/logger";
@@ -236,6 +239,34 @@ export async function savePersonalNote(eventId: string, content: string) {
     const parsedEventId = eventIdSchema.parse(eventId);
     const parsedContent = personalNoteSchema.parse(content);
     return repoSavePersonalNote(user.id, parsedEventId, parsedContent);
+  });
+}
+
+/** The date moves this follower has yet to be shown. Reading them doesn't use them up: see markDateNoticesDisplayed. */
+export async function getDateNotices() {
+  return withActionLogging("calendar.getDateNotices", async () => {
+    const user = await requireUser();
+    return (await listUnseenNotices(user.id)).map(({ id, updatedAt, eventId, event, from, to }) => ({
+      id,
+      updatedAt,
+      eventId,
+      title: eventFullTitle(event),
+      oldDate: describeDate(from),
+      newDate: describeDate(to),
+    }));
+  });
+}
+
+const shownNoticesSchema = boundedArray(
+  z.object({ id: z.string().min(1).max(MAX_ID_LENGTH), updatedAt: z.date() }),
+  MAX_NOTICES_SHOWN,
+);
+
+/** Called by the banner once it is really on screen, after which these are never shown again. */
+export async function markDateNoticesDisplayed(shown: z.input<typeof shownNoticesSchema>) {
+  return withActionLogging("calendar.markDateNoticesDisplayed", async () => {
+    const user = await requireUser();
+    await markNoticesDisplayed(user.id, shownNoticesSchema.parse(shown), new Date());
   });
 }
 

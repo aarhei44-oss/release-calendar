@@ -14,8 +14,8 @@ import type { RunDiffChange } from "./types";
  *
  * Only emits a change where the status actually transitioned. A verdict that
  * only moved a date (or held one) with no status change produces no
- * ScanChange here, same as v1: `kind` has no "date_changed" case, so v1 never
- * notified on those either.
+ * ScanChange here: moved dates go to followers alone, and are found separately
+ * (lib/notifications/dateMoves.ts).
  *
  * An event leaving CANCELLED is skipped as well. No cancellation was ever
  * announced to us, so that is the gate correcting its own old mistake

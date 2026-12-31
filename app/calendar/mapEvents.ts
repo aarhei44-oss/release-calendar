@@ -1,5 +1,5 @@
 import type { CalendarEvent } from "@/data/calendar/calendarRepo";
-import { productTypeLabel } from "./eventDisplay";
+import { productTypeLabel, regionBadgeLabel, typeBadgeLabel } from "./eventDisplay";
 
 export type MappedCalendarEvent = {
   id: string;
@@ -53,10 +53,16 @@ function dateSpanFor(event: CalendarEvent): { start: Date; end: Date } | null {
   }
 }
 
-export function eventTitle(event: CalendarEvent): string {
+export function eventTitle(event: { productSet: Pick<CalendarEvent["productSet"], "name" | "code"> }): string {
   const name = event.productSet.name ?? event.productSet.code ?? "Untitled release";
   const productType = productTypeLabel(event.productSet.code, name);
   return productType ? `${name} (${productType})` : name;
+}
+
+/** The title with what the badges would say, for plain text such as a message: "Foundations (Prerelease, JP)". */
+export function eventFullTitle(event: Parameters<typeof eventTitle>[0] & Pick<CalendarEvent, "type" | "region">): string {
+  const labels = [typeBadgeLabel(event.type), regionBadgeLabel(event.region)].filter(Boolean);
+  return labels.length > 0 ? `${eventTitle(event)} (${labels.join(", ")})` : eventTitle(event);
 }
 
 /**

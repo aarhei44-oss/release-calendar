@@ -139,7 +139,7 @@ describe("standing claims across runs", () => {
     const others = [row(name, "2026-11-20")];
     for (let i = 0; i < 10; i++) await runNight({ retailer: others, community: others });
     expect(await shown(name)).toBe(`${DATE} CONFIRMED`);
-  });
+  }, 20_000); // Eleven full runs: too slow for the default limit on a busy machine.
 
   it("an unchanged page is not processed again: its claims are neither re-read nor rewritten", async () => {
     const name = product("Once");

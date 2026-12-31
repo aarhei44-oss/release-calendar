@@ -1,5 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { rememberForAllPins } from "@/data/ingest/cleanupRepo";
+import { mergeDateNotices } from "@/data/notifications/dateNoticesRepo";
 import { prisma } from "@/lib/prisma";
 
 /** Database access for merging duplicate products. What to merge, and which event becomes which, is decided in lib/ingest/merge.ts. */
@@ -157,6 +158,7 @@ async function mergeEvents(tx: Prisma.TransactionClient, pair: MergePlan["pairs"
     where: { releaseEventId: dropId, userId: { notIn: followers.map((row) => row.userId) } },
     data: toKeep,
   });
+  await mergeDateNotices(tx, dropId, keepId);
 
   for (const note of await tx.eventPersonalNote.findMany({ where: { releaseEventId: dropId } })) {
     const own = await tx.eventPersonalNote.findUnique({
@@ -224,6 +226,10 @@ async function mergeEvents(tx: Prisma.TransactionClient, pair: MergePlan["pairs"
       lastSeenAt: seen.length > 0 ? new Date(Math.max(...seen.map((date) => date.getTime()))) : null,
     },
   });
+  // Links to the event that goes, and to any already merged into it, lead to the one that stays.
+  await tx.mergedEvent.updateMany({ where: { releaseEventId: dropId }, data: { releaseEventId: keepId } });
+  await tx.mergedEvent.create({ data: { fromEventId: dropId, releaseEventId: keepId } });
+
   // Only what the kept event already has is still attached: a second follow, a joined note.
   await tx.releaseEvent.delete({ where: { id: dropId } });
 }

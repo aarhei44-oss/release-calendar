@@ -13,7 +13,10 @@ export async function followEvent(userId: string, releaseEventId: string) {
 }
 
 export async function unfollowEvent(userId: string, releaseEventId: string) {
-  await prisma.eventFollow.deleteMany({ where: { userId, releaseEventId } });
+  await prisma.$transaction([
+    prisma.eventFollow.deleteMany({ where: { userId, releaseEventId } }),
+    prisma.dateNotice.deleteMany({ where: { userId, releaseEventId } }),
+  ]);
 }
 
 export async function dismissEvent(userId: string, releaseEventId: string) {

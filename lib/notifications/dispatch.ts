@@ -6,7 +6,7 @@ import {
 import { logEvent } from "@/lib/logger";
 import { sendAdminAlarmEmail, sendEmailAlert } from "./email";
 import { sendAdminAlarmDiscord, sendDiscordAlert } from "./discord";
-import type { ScanChange } from "./types";
+import type { PersonalChange, ScanChange } from "./types";
 
 type RecipientAccumulator = {
   emailChangesByUser: Map<string, { email: string; changes: Set<ScanChange> }>;
@@ -52,16 +52,20 @@ function accumulate(
  * still only sent once, since both paths add into the same per-user Set
  * keyed by change object identity (both paths reference the same original
  * ScanChange objects, so the Set's reference-equality dedup just works).
+ * `personal` changes go to the one follower each names, in that same message.
  * Each recipient's send is isolated in its own try/catch -- one bad
  * address or transport hiccup shouldn't drop alerts for everyone else, and
  * this whole pass is itself best-effort from orchestrate.ts's point of view
  * (a notification failure must never fail the scan that produced the data).
  */
-export async function dispatchScanChangeNotifications(changes: ScanChange[]): Promise<void> {
-  if (changes.length === 0) return;
+export async function dispatchScanChangeNotifications(
+  changes: ScanChange[],
+  personal: PersonalChange[] = [],
+): Promise<void> {
+  if (changes.length === 0 && personal.length === 0) return;
 
   const installIds = [...new Set(changes.map((change) => change.installId))];
-  const eventIds = [...new Set(changes.map((change) => change.eventId))];
+  const eventIds = [...new Set([...changes, ...personal.map(({ change }) => change)].map((change) => change.eventId))];
   const [installSubscribers, eventFollowers] = await Promise.all([
     getSubscribersForInstalls(installIds),
     getFollowersForEvents(eventIds),
@@ -90,6 +94,8 @@ export async function dispatchScanChangeNotifications(changes: ScanChange[]): Pr
   for (const follower of eventFollowers) {
     const eventChanges = changesByEvent.get(follower.eventId);
     if (eventChanges) accumulate(acc, follower, eventChanges);
+    const own = personal.filter(({ userId, change }) => userId === follower.userId && change.eventId === follower.eventId);
+    if (own.length > 0) accumulate(acc, follower, own.map(({ change }) => change));
   }
 
   for (const [userId, entry] of acc.emailChangesByUser) {

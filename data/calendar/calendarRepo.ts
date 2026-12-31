@@ -322,7 +322,15 @@ export async function getMergedProductSlug(gameSlug: string, setSlug: string): P
   return merge?.productSet.slug ?? null;
 }
 
+/** One event with everything its card shows. The id of an event that was merged into another finds the one that stayed. */
 export async function getEventDetail(eventId: string) {
+  const event = await findEventDetail(eventId);
+  if (event) return event;
+  const merged = await prisma.mergedEvent.findUnique({ where: { fromEventId: eventId } });
+  return merged ? findEventDetail(merged.releaseEventId) : null;
+}
+
+async function findEventDetail(eventId: string) {
   return prisma.releaseEvent.findUnique({
     where: { id: eventId },
     include: {

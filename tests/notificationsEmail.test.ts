@@ -64,6 +64,19 @@ describe("sendEmailAlert", () => {
     expect(mail.text).toContain("ANNOUNCED -> CONFIRMED");
   });
 
+  it("gives both dates of a move, and only the new one when there was none before", async () => {
+    process.env.SMTP_HOST = "smtp.example.com";
+    const { sendEmailAlert } = await import("@/lib/notifications/email");
+    const moved: ScanChange = { ...CHANGE, kind: "date_changed", previousDate: "Feb 5, 2027", date: "Feb 12, 2027" };
+
+    await sendEmailAlert("user@example.com", [moved, { ...moved, previousDate: undefined }]);
+
+    expect(sendMail.mock.calls[0][0].text).toBe(
+      "Magic: The Gathering - Foundations: date changed: Feb 5, 2027 -> Feb 12, 2027\n" +
+        "Magic: The Gathering - Foundations: now has a date: Feb 12, 2027",
+    );
+  });
+
   it("reuses one transporter across multiple sends instead of reconnecting each time", async () => {
     process.env.SMTP_HOST = "smtp.example.com";
     const { sendEmailAlert } = await import("@/lib/notifications/email");

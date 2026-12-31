@@ -1,5 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
+import { syncUnseenNotices } from "@/data/notifications/dateNoticesRepo";
 import { logEvent } from "@/lib/logger";
 import {
   emptyTotals,
@@ -105,7 +106,7 @@ async function replayLocked(run: StoredRun, options: ReplayOptions): Promise<Rep
   // diff (see orchestrate.ts's executeIngest, the only caller that dispatches
   // them) -- a replay can happen any number of times, days or weeks later.
   // releasedEvents is dropped for the same reason: a replay must not re-announce
-  // a release.
+  // a release. Nor does it tell followers about a moved date.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- destructured purely to drop it, see comment above
   const { diffChanges: _diffChanges, releasedEvents: _releasedEvents, ...stageTotals } = await runStagesFromPayloads({
     scanRunId: runId,
@@ -114,6 +115,16 @@ async function replayLocked(run: StoredRun, options: ReplayOptions): Promise<Rep
     providerKeys: options.providers,
   });
   const totals: IngestTotals = { ...emptyTotals(), ...stageTotals };
+
+  // Creates nothing: a notice still waiting to be seen must not give a date this replay replaced.
+  await syncUnseenNotices().catch((error) => {
+    logEvent({
+      action: "ingest.syncUnseenNotices",
+      scanRunId: runId,
+      outcome: "error",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
 
   logEvent({
     action: "ingest.replayRun",

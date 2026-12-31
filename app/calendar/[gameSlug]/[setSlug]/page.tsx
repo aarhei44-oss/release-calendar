@@ -42,7 +42,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   // reattaching productSet here (the real one, not a stand-in) satisfies
   // the type without changing any behavior.
   const description = soonest
-    ? `${setName} for ${gameName} -- ${formatEventDate({ ...soonest, productSet })}. Status: ${soonest.status.toLowerCase()}. Cross-checked against official sources, retailers, and community trackers.`
+    ? `${setName} for ${gameName} -- ${formatEventDate(soonest)}. Status: ${soonest.status.toLowerCase()}. Cross-checked against official sources, retailers, and community trackers.`
     : `${setName} for ${gameName}, tracked by Release Watcher.`;
   const canonical = `/calendar/${gameSlug}/${setSlug}`;
 
@@ -134,7 +134,7 @@ export default async function ProductSetDetailPage({ params }: Props) {
                   </span>
                 )}
                 <span className="font-medium text-gray-900 dark:text-gray-100">
-                  {formatEventDate({ ...event, productSet })}
+                  {formatEventDate(event)}
                 </span>
               </div>
               <span className={`shrink-0 rounded px-2 py-0.5 text-xs font-medium ${statusBadgeClass(event.status)}`}>

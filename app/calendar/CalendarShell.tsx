@@ -16,6 +16,7 @@ import { MonthSwitcher } from "./MonthSwitcher";
 import { ClientCalendar } from "./ClientCalendar";
 import { MobileMonthCalendar } from "./MobileMonthCalendar";
 import { EventsList } from "./EventsList";
+import { DateNoticeBanner } from "./DateNoticeBanner";
 import { EventDrawer } from "./EventDrawer";
 import { mapEventsForGrid } from "./mapEvents";
 import { RangeWindowSection } from "./RangeWindowSection";
@@ -31,9 +32,10 @@ type Props = {
   installOptions: InstallOption[];
   /** Keyed by event id; events with no reactions are simply absent. */
   reactionSummaries?: Record<string, ReactionCounts>;
+  signedIn: boolean;
 };
 
-export function CalendarShell({ parsed, events, installOptions, reactionSummaries }: Props) {
+export function CalendarShell({ parsed, events, installOptions, reactionSummaries, signedIn }: Props) {
   const router = useRouter();
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [isPending, startTransition] = useTransition();
@@ -96,6 +98,13 @@ export function CalendarShell({ parsed, events, installOptions, reactionSummarie
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {signedIn && (
+          <DateNoticeBanner
+            covered={eventId !== null || filtersOpen}
+            hrefFor={(id) => buildCalendarHref(parsed, { eventId: id })}
+            onOpenEvent={setEventIdShallow}
+          />
+        )}
         <div className="flex shrink-0 items-center justify-between gap-2 p-4 pb-0">
           <div className="flex items-center gap-2">
             <Tabs

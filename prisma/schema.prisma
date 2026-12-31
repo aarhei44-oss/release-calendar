@@ -295,6 +295,8 @@ model ReleaseEvent {
   eventPersonalNotes EventPersonalNote[]
   eventDismissals    EventDismissal[]
   eventReactions     EventReaction[]
+  dateNotices        DateNotice[]
+  mergedEvents       MergedEvent[]
   reviewItems        ReviewItem[]
 
   // (productSetId, type, region) is the v2 ingest pipeline's event key: a
@@ -481,6 +483,17 @@ model ProductMerge {
 
   @@unique([tcgProfileInstallId, fromSlug])
   @@index([productSetId])
+}
+
+/// An event that a merge replaced with another, kept so links to it still open.
+model MergedEvent {
+  fromEventId    String @id
+  /// The surviving event. If that one is later merged too, this follows it.
+  releaseEventId String
+
+  releaseEvent ReleaseEvent @relation(fields: [releaseEventId], references: [id], onDelete: Cascade)
+
+  @@index([releaseEventId])
 }
 
 /// The replay substrate: one stored response body per (run, provider), written
@@ -784,6 +797,7 @@ model User {
   eventPersonalNotes EventPersonalNote[]
   eventDismissals    EventDismissal[]
   eventReactions     EventReaction[]
+  dateNotices        DateNotice[]
 }
 
 model Account {
@@ -921,6 +935,28 @@ model EventReaction {
   @@unique([userId, releaseEventId])
   @@index([releaseEventId, emoji])
   @@index([movedFromReleaseEventId])
+}
+
+/// A followed event's date moved, and its follower is to be shown so once
+/// (lib/notifications/dateMoves.ts). One row per person and event: a later move
+/// reuses it. Dates are SerializedDate JSON, `{"kind":"TBD"}` when undated.
+model DateNotice {
+  id             String    @id @default(cuid())
+  userId         String
+  releaseEventId String
+  /// What the event showed before the first move the follower hasn't seen.
+  oldDate        Json
+  newDate        Json
+  createdAt      DateTime
+  /// When the banner was on screen. Null means not yet.
+  displayedAt    DateTime?
+  updatedAt      DateTime  @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  releaseEvent ReleaseEvent @relation(fields: [releaseEventId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, releaseEventId])
+  @@index([releaseEventId])
 }
 
 // ---------------------------------------------------------------------------

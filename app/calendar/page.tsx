@@ -159,6 +159,7 @@ export default async function CalendarPage({ searchParams }: Props) {
         events={events}
         installOptions={installOptions}
         reactionSummaries={reactionSummaries}
+        signedIn={!!session?.user}
       />
     </>
   );

@@ -8,8 +8,11 @@ import type {
 } from "@/app/generated/prisma/client";
 import * as cleanupRepo from "@/data/ingest/cleanupRepo";
 import * as ingestRepo from "@/data/ingest/ingestRepo";
+import { listFollowedDates, type FollowedDate } from "@/data/notifications/dateNoticesRepo";
 import { logEvent } from "@/lib/logger";
+import { recordDateMoves } from "@/lib/notifications/dateMoves";
 import { dispatchScanChangeNotifications } from "@/lib/notifications/dispatch";
+import type { PersonalChange, ScanChange } from "@/lib/notifications/types";
 import { runAdminAlertPass } from "./alerts";
 import { applyVerdicts, type ApplyItem, type OpenReviewItem } from "./apply";
 import { buildStandingClaims, type OriginReads } from "./claims";
@@ -233,11 +236,19 @@ async function executeIngest(
   const now = params.now ?? new Date();
   const { scopeType, scopeId } = params.scope;
   const totals = emptyTotals();
+  /** What followers were shown until now. Null once compared with what this run leaves. */
+  let followed: FollowedDate[] | null = null;
 
   try {
     // ---- The month's cleanup, if no run has done it yet. ----
     // Before anything is fetched, and for every game whatever this run's scope.
     await runMonthlyCleanup({ now });
+
+    // After the cleanup, before anything can move a date.
+    followed = await listFollowedDates().catch((error) => {
+      logFailure("ingest.listFollowedDates", scanRunId, error);
+      return null;
+    });
 
     const installs = await ingestRepo.getInstallsForScan(scopeType, scopeId);
     const games = installs.map((install) => install.package.slug);
@@ -256,6 +267,8 @@ async function executeIngest(
       providersFetched: totals.providersFetched,
       providersFailed: totals.providersFailed,
     });
+    const dateMoves = await noticeDateMoves(scanRunId, followed, now);
+    followed = null;
 
     // A run where some providers failed is a *partial*, not a failure: the
     // successes have already been applied, and marking the whole run FAILED
@@ -272,38 +285,16 @@ async function executeIngest(
     // Runs after finalize, and swallows its own errors, because it is
     // observability rather than pipeline work: a notification transport failing
     // must never turn a run that produced good data into a FAILED one.
-    await runAdminAlertPass({ now, changes: diffChanges }).catch((error) => {
-      logEvent({
-        action: "ingest.adminAlertPass",
-        scanRunId,
-        outcome: "error",
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    await runAdminAlertPass({ now, changes: diffChanges }).catch((error) =>
+      logFailure("ingest.adminAlertPass", scanRunId, error),
+    );
 
-    // ---- Subscriber/follower change notifications. ----
-    // Same placement and reasoning as the freshness pass above: runs after
-    // finalize, swallows its own errors, and must never turn a run that
-    // produced good data into a FAILED one just because a mail transport
-    // hiccupped. Deliberately *not* inside runStagesFromPayloads (shared with
-    // replay.ts's replayRun/retryRun) -- replaying a past run must never
-    // re-fire "new release" emails for something that already happened.
-    await notifyOfIngestChanges(scanRunId, diffChanges).catch((error) => {
-      logEvent({
-        action: "ingest.dispatchNotifications",
-        scanRunId,
-        outcome: "error",
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-    await notifyOfReleases(releasedEvents).catch((error) => {
-      logEvent({
-        action: "ingest.dispatchReleaseNotifications",
-        scanRunId,
-        outcome: "error",
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    // ---- Subscriber/follower notifications: at most one message each per run. ----
+    // Same placement and reasoning as the admin alerts above. Deliberately *not*
+    // inside runStagesFromPayloads (shared with replay.ts's replayRun/retryRun)
+    // -- replaying a past run must never re-fire "new release" emails for
+    // something that already happened.
+    await notifyOfChanges(scanRunId, diffChanges, releasedEvents, dateMoves);
 
     logEvent({
       action: "ingest.runIngest",
@@ -317,6 +308,9 @@ async function executeIngest(
     });
     return { skipped: false, scanRunId, totals };
   } catch (error) {
+    // A run can move dates and then fail. The next one would find nothing left to
+    // compare them with, so followers are told now.
+    if (followed) await notifyOfChanges(scanRunId, [], [], await noticeDateMoves(scanRunId, followed, now));
     await ingestRepo.finalizeIngestRun(scanRunId, {
       status: "FAILED",
       totals: totals as unknown as Prisma.InputJsonValue,
@@ -335,6 +329,19 @@ async function executeIngest(
   } finally {
     await ingestRepo.releaseJobLock(JOB_NAME, LOCK_SCOPE_KEY, lockOwnerId);
   }
+}
+
+function logFailure(action: string, scanRunId: string, error: unknown): void {
+  logEvent({ action, scanRunId, outcome: "error", error: error instanceof Error ? error.message : String(error) });
+}
+
+/** Stores a notice for each follower whose event moved. Never throws, for the same reason the alert passes don't. */
+async function noticeDateMoves(scanRunId: string, before: FollowedDate[] | null, now: Date): Promise<PersonalChange[]> {
+  if (!before || before.length === 0) return [];
+  return recordDateMoves(before, now).catch((error) => {
+    logFailure("ingest.recordDateMoves", scanRunId, error);
+    return [];
+  });
 }
 
 /** Whether no provider in this run produced anything usable: each one either failed to fetch or would not parse. */
@@ -745,9 +752,10 @@ export async function runStagesFromPayloads(params: {
   // it has to read them settled. See lib/ingest/derivePrereleases.ts.
   //
   // Its changes stay out of `diffChanges`, which is what drives subscriber
-  // email (notifyOfIngestChanges). A derived prerelease is arithmetic on a
-  // shelf date the follower was already told about, so mailing it as separate
-  // news would double every announcement.
+  // email (notifyOfChanges). A derived prerelease is arithmetic on a shelf date
+  // the subscriber was already told about, so mailing it as separate news would
+  // double every announcement. Whoever follows the prerelease itself is told
+  // when it moves (lib/notifications/dateMoves.ts).
   const derived = await derivePrereleaseEvents({ installIds, now, scanRunId });
   totals.prereleasesDerived = derived.written;
   totals.prereleasesRetracted = derived.retracted;
@@ -758,7 +766,7 @@ export async function runStagesFromPayloads(params: {
   // Apply so a date the gate just moved is judged at its new value. Like the
   // derive pass its changes stay out of `diffChanges`: those drive
   // "status changed" alerts, and a set shipping is announced by its own
-  // "released" alert (notifyOfReleases), sent for recent releases only.
+  // "released" alert (toReleaseChanges), sent for recent releases only.
   const lifecycle = await runReleaseLifecycle({ installIds, now });
   totals.eventsReleased = lifecycle.released.length;
   totals.errors += lifecycle.errors;
@@ -1000,33 +1008,47 @@ function orderShelfFirst(work: GateWork[]): GateWork[] {
 }
 
 /**
- * Resolves this run's diff into the subscriber/follower alert shape and
- * dispatches it. A thin wrapper around ./notifications' toScanChanges purely
- * so the DB lookup (which event belongs to which install/game) and the pure
- * mapping stay separately testable.
+ * Sends subscribers and followers everything this run has to tell them, in one
+ * message each: new releases and status changes, sets that shipped, and, to
+ * followers only, moved dates. Never throws.
  */
-async function notifyOfIngestChanges(scanRunId: string, diffChanges: RunDiffChange[]): Promise<void> {
-  if (diffChanges.length === 0) return;
-  const context = await ingestRepo.getChangeContextForEvents(diffChanges.map((c) => c.releaseEventId));
-  const scanChanges = toScanChanges(diffChanges, new Map(context.map((c) => [c.eventId, c])));
-  await dispatchScanChangeNotifications(scanChanges);
+async function notifyOfChanges(
+  scanRunId: string,
+  diffChanges: RunDiffChange[],
+  releasedEvents: ReleasedEvent[],
+  dateMoves: PersonalChange[],
+): Promise<void> {
+  try {
+    const context = new Map(
+      (
+        await ingestRepo.getChangeContextForEvents([
+          ...diffChanges.map((change) => change.releaseEventId),
+          ...releasedEvents.map((event) => event.id),
+        ])
+      ).map((c) => [c.eventId, c]),
+    );
+    await dispatchScanChangeNotifications(
+      [...toScanChanges(diffChanges, context), ...toReleaseChanges(releasedEvents, context)],
+      dateMoves,
+    );
+  } catch (error) {
+    logFailure("ingest.dispatchNotifications", scanRunId, error);
+  }
 }
 
 /**
- * Tells followers and subscribers that a set has shipped, for shelf events that
- * crossed their date recently. Older ones were marked RELEASED silently -- see
+ * The news that a set has shipped, for shelf events that crossed their date
+ * recently. Older ones were marked RELEASED silently -- see
  * ReleasedEvent.recent -- and prerelease rows are left out: "Reality Fracture
  * Prerelease is now released" is not a thing anyone wants to be told.
  */
-async function notifyOfReleases(released: ReleasedEvent[]): Promise<void> {
-  const notable = released.filter((event) => event.recent && event.type === "SHELF");
-  if (notable.length === 0) return;
-  const context = new Map(
-    (await ingestRepo.getChangeContextForEvents(notable.map((event) => event.id))).map((c) => [c.eventId, c]),
-  );
-  const changes = notable.flatMap((event) => {
+function toReleaseChanges(
+  released: ReleasedEvent[],
+  context: Map<string, { installId: string; gameName: string; productSetName: string }>,
+): ScanChange[] {
+  return released.flatMap((event) => {
     const ctx = context.get(event.id);
-    if (!ctx) return [];
+    if (!ctx || !event.recent || event.type !== "SHELF") return [];
     return [
       {
         installId: ctx.installId,
@@ -1039,7 +1061,6 @@ async function notifyOfReleases(released: ReleasedEvent[]): Promise<void> {
       },
     ];
   });
-  await dispatchScanChangeNotifications(changes);
 }
 
 /**
