@@ -38,11 +38,14 @@ yarn-error.log*
 .env*
 !.env.example
 
-# claude code local settings
-.claude/settings.local.json
+# local tool settings (personal permissions and paths)
+/.claude/
+/.vscode/
 
 # local-machine environment/ops notes (real infra details -- repo is public, never commit)
 /ENVIRONMENT.md
+/ingest-process.md
+/ingest-redesign-plan.md
 
 # sqlite
 *.db
