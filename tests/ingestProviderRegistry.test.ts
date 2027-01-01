@@ -107,18 +107,18 @@ describe("provider registry: per-game coverage", () => {
     expect(coverage).toEqual({
       "pokemon-tcg": ["bulbapedia", "tcgplayer", "wikipedia"],
       "magic-the-gathering": ["scryfall", "tcgplayer", "wikipedia", "wizards-official"],
-      "yugioh-tcg": ["tcgplayer", "ygoprodeck"],
+      "yugioh-tcg": ["konami-official", "tcgplayer", "ygoprodeck"],
       "disney-lorcana": ["tcgplayer", "wikipedia"],
       "riftbound": ["riot-official", "tcgplayer", "wikipedia"],
       "one-piece-tcg": ["bandai-official", "tcgplayer"],
       "gundam-card-game": ["bandai-official", "tcgplayer"],
       "union-arena-tcg": ["bandai-official", "tcgplayer"],
-      "flesh-and-blood": ["tcgplayer", "wikipedia"],
+      "flesh-and-blood": ["phd-games", "tcgplayer", "wikipedia"],
       "digimon-card-game": ["bandai-official", "tcgplayer"],
     });
   });
 
-  it("gives One Piece, Gundam, Riftbound, Union Arena, Digimon and Magic an OFFICIAL origin, which is what rule G1 needs", () => {
+  it("gives One Piece, Gundam, Riftbound, Union Arena, Digimon, Magic and Yu-Gi-Oh! an OFFICIAL origin, which is what rule G1 needs", () => {
     // One Piece and Gundam were the two single-origin games, publishable only
     // through G3's seven-day hold. An OFFICIAL claim publishes on
     // first sight -- and until the Bandai providers existed, no origin in the
@@ -134,6 +134,7 @@ describe("provider registry: per-game coverage", () => {
       "union-arena-tcg",
       "digimon-card-game",
       "magic-the-gathering",
+      "yugioh-tcg",
     ] as const) {
       const tiers = providersForGames([game]).map((provider) => provider.tier);
       expect(tiers, `${game}`).toContain("OFFICIAL");
@@ -144,6 +145,7 @@ describe("provider registry: per-game coverage", () => {
       "bandai-gundam",
       "bandai-onepiece",
       "bandai-unionarena",
+      "konami",
       "playriftbound",
       "wizards-wpn",
     ]);

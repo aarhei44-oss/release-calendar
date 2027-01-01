@@ -175,6 +175,8 @@ describe("the cutoff", () => {
       "bandai-onepiece": "bandaiOnePiece.pages.json",
       "bandai-unionarena": "bandaiUnionArena.pages.json",
       bulbapedia: "bulbapedia.pages.json",
+      konami: "konami.pages.json",
+      "phd-games": "phdGames.pages.json",
       playriftbound: "playriftbound.pages.json",
       scryfall: "scryfall.sets.json",
       tcgcsv: "tcgcsv.groups.json",

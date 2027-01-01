@@ -3,6 +3,8 @@ import { bandaiGundamProvider } from "./bandaiGundam";
 import { bandaiOnePieceProvider } from "./bandaiOnePiece";
 import { bandaiUnionArenaProvider } from "./bandaiUnionArena";
 import { bulbapediaProvider } from "./bulbapedia";
+import { konamiProvider } from "./konami";
+import { phdGamesProvider } from "./phdGames";
 import { playriftboundProvider } from "./playriftbound";
 import { scryfallProvider } from "./scryfall";
 import { tcgcsvProvider } from "./tcgcsv";
@@ -28,20 +30,22 @@ import { ygoprodeckProvider } from "./ygoprodeck";
  *   pokemon-tcg         tcgplayer, wikipedia, bulbapedia   (3 independent, G2)
  *   magic-the-gathering tcgplayer, wikipedia, scryfall, wizards-official (3 independent, and G1;
  *                                                          scryfall derives from wizards-official, so they count as one)
- *   yugioh-tcg          tcgplayer, ygoprodeck              (2 independent, G2)
+ *   yugioh-tcg          tcgplayer, ygoprodeck, konami-official (2 independent, and G1;
+ *                                                          ygoprodeck derives from konami-official, so they count as one)
  *   disney-lorcana      tcgplayer, wikipedia               (2 independent, G2)
  *   riftbound           tcgplayer, wikipedia, riot-official (3, and G1)
  *   one-piece-tcg       tcgplayer, bandai-official         (2, and G1)
  *   gundam-card-game    tcgplayer, bandai-official         (2, and G1)
  *   union-arena-tcg     tcgplayer, bandai-official         (2, and G1)
  *   digimon-card-game   tcgplayer, bandai-official         (2, and G1)
- *   flesh-and-blood     tcgplayer, wikipedia               (2, G2)
+ *   flesh-and-blood     tcgplayer, wikipedia, phd-games    (3, G2)
  *
  * Flesh and Blood's own site (fabtcg.com) would be its OFFICIAL origin, but it
  * answers 403 to every non-browser request, including from the production
- * droplet, so Wikipedia's set table is the second origin instead.
+ * droplet, so Wikipedia's set table and a distributor's posts corroborate
+ * TCGplayer instead.
  *
- * The Bandai entries, playriftbound and wizardsWpn are the pipeline's OFFICIAL-tier
+ * The Bandai entries, konami, playriftbound and wizardsWpn are the pipeline's OFFICIAL-tier
  * origins, which makes them the only providers whose claims satisfy gate rule
  * G1 -- one official source is enough on its own. Before the Bandai providers,
  * One Piece and Gundam had tcgcsv alone and could only publish through G3's
@@ -105,6 +109,8 @@ export const PRODUCTION_PROVIDERS: readonly Provider[] = [
   bandaiUnionArenaProvider,
   bandaiDigimonProvider,
   wizardsWpnProvider,
+  konamiProvider,
+  phdGamesProvider,
 ];
 
 for (const provider of PRODUCTION_PROVIDERS) {

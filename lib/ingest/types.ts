@@ -86,6 +86,8 @@ export const ORIGINS = {
   // real independent evidence of a street date -- and also the source most
   // prone to placeholder dates, hence gate rule G3.
   tcgplayer: { key: "tcgplayer", tier: "RETAILER", derivesFrom: null },
+  // A distributor sells to stores from the publisher's own solicitations, not from TCGplayer's listings.
+  "phd-games": { key: "phd-games", tier: "RETAILER", derivesFrom: null },
 
   wikipedia: { key: "wikipedia", tier: "COMMUNITY", derivesFrom: null },
 
