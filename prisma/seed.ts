@@ -158,19 +158,22 @@ const LAUNCH_PACKAGES = [
 // video game/anime news, not the card game).
 //
 // Fourth pass (2026-12-31). With the Will began answering 403 in November, so
-// the three blocked feeds moved to RETIRED_FEED_URLS; Digimon has no feed until
-// one turns up. Gundam, Union Arena and Flesh and Blood got their first feeds:
+// the three blocked feeds moved to RETIRED_FEED_URLS; Digimon
+// has no feed, so its official home page is read instead, once a day
+// (lib/news/digimonTopics.ts). Gundam, Union Arena and Flesh and Blood got their first feeds:
 // the .gg ones are fan sites (same network as Riftbound.gg) that mostly repost
 // the publisher's own news. OnePiece.gg files gambling advertorials under
-// "Overview", so only its News and Products categories are taken.
+// "Overview", so only its News and Products categories are taken. Lorcana's feed
+// and Flesh and Blood's Bluesky account (Bluesky serves RSS for every profile,
+// and its robots.txt allows it) are the publishers' own.
 //
 // Production doesn't run this seed on boot: a change here also needs a migration
-// (see 20261231030000_add_news_category_filter).
+// (see 20261231040000_add_official_news_sources).
 const NEWS_FEED_SOURCES: Array<{
   packageSlug: string;
   label: string;
   feedUrl: string;
-  tier: "COMMUNITY" | "RETAILER";
+  tier: "OFFICIAL" | "COMMUNITY" | "RETAILER";
   includeCategories?: string[];
 }> = [
   {
@@ -251,6 +254,24 @@ const NEWS_FEED_SOURCES: Array<{
     feedUrl: "https://onepiece.gg/feed/",
     tier: "COMMUNITY",
     includeCategories: ["News", "Products"],
+  },
+  {
+    packageSlug: "disney-lorcana",
+    label: "Disney Lorcana",
+    feedUrl: "https://disneylorcana.com/en/feed/",
+    tier: "OFFICIAL",
+  },
+  {
+    packageSlug: "flesh-and-blood",
+    label: "Flesh and Blood on Bluesky",
+    feedUrl: "https://bsky.app/profile/fabtcg.com/rss",
+    tier: "OFFICIAL",
+  },
+  {
+    packageSlug: "digimon-card-game",
+    label: "Digimon Card Game",
+    feedUrl: "https://world.digimoncard.com/",
+    tier: "OFFICIAL",
   },
 ];
 

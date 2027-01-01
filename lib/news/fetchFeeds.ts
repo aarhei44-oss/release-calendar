@@ -2,6 +2,7 @@ import Parser from "rss-parser";
 import * as newsRepo from "@/data/news/newsRepo";
 import type { NewsItemInput } from "@/data/news/newsRepo";
 import { conditionalHeaders, decodeValidators, encodeValidators } from "@/lib/ingest/fetch";
+import { DIGIMON_TOPICS_URL, parseDigimonTopics } from "@/lib/news/digimonTopics";
 
 // RSS/Atom first; some hosts serve feeds as plain XML or text.
 const FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5";
@@ -45,6 +46,21 @@ export const NEWS_SOURCE_TIMEOUT_MS = 30_000;
  */
 export const NEWS_RUN_COOLDOWN_MS = 15 * 60 * 1000;
 
+/**
+ * Sources that are a web page rather than a feed, by address. A page is read at
+ * most once a day, however often the news run fires.
+ */
+const PAGE_SOURCES: Partial<Record<string, (html: string) => NewsItemInput[]>> = {
+  [DIGIMON_TOPICS_URL]: parseDigimonTopics,
+};
+
+/** A little under a day, so a run that starts slightly early doesn't push the read to the next run. */
+export const NEWS_PAGE_INTERVAL_MS = 23 * 60 * 60 * 1000;
+
+const PAGE_ACCEPT = "text/html";
+
+const MAX_DERIVED_TITLE_LENGTH = 120;
+
 const parser = new Parser();
 
 type EnabledSource = Awaited<ReturnType<typeof newsRepo.listEnabledSources>>[number];
@@ -68,6 +84,45 @@ function isAllowed(allowed: Set<string>, category: unknown): boolean {
   return typeof name === "string" && allowed.has(name.trim().toLowerCase());
 }
 
+/**
+ * An item's title and summary. Social posts (Bluesky's RSS) have no title, so
+ * the post's first line becomes the title and the rest the summary. Null when
+ * there is no text at all.
+ */
+function headline(item: Parser.Item): { title: string; summary: string | null } | null {
+  const text = item.contentSnippet?.trim() || item.summary?.trim() || "";
+  const title = item.title?.trim();
+  if (title) return { title, summary: text || null };
+  if (!text) return null;
+
+  const [firstLine, ...rest] = text.split("\n");
+  if (firstLine.length <= MAX_DERIVED_TITLE_LENGTH) {
+    return { title: firstLine.trim(), summary: rest.join("\n").trim() || null };
+  }
+  const cut = firstLine.slice(0, MAX_DERIVED_TITLE_LENGTH);
+  return { title: `${cut.replace(/\s+\S*$/, "")}…`, summary: text };
+}
+
+async function parseFeed(source: EnabledSource, body: string): Promise<NewsItemInput[]> {
+  const feed = await parser.parseString(body);
+  const allowed = allowedCategories(source);
+  return (feed.items ?? [])
+    .filter((item) => !allowed || (item.categories ?? []).some((name) => isAllowed(allowed, name)))
+    .flatMap((item) => {
+      const text = headline(item);
+      if (!item.link || !text) return [];
+      return {
+        ...text,
+        url: item.link,
+        publishedAt: item.isoDate
+          ? new Date(item.isoDate)
+          : item.pubDate
+            ? new Date(item.pubDate)
+            : new Date(),
+      };
+    });
+}
+
 /** One source's fetch, isolated so a single feed failing (dead URL, malformed
  * XML, a timeout) never stops the rest of the run -- same principle
  * lib/ingest/orchestrate.ts applies per-candidate during a scan.
@@ -81,11 +136,17 @@ async function fetchOneSource(
   fetchImpl: typeof globalThis.fetch,
   timeoutMs: number,
 ): Promise<void> {
+  const parsePage = PAGE_SOURCES[source.feedUrl];
+  if (parsePage && source.lastFetchedAt) {
+    const elapsed = Date.now() - source.lastFetchedAt.getTime();
+    if (elapsed >= 0 && elapsed < NEWS_PAGE_INTERVAL_MS) return;
+  }
+
   try {
     // UA + If-None-Match / If-Modified-Since, built by the same helper ingest
     // uses. lastEtag holds encodeValidators() output, which decodes a bare
     // ETag written before Last-Modified was stored, too.
-    const headers = { ...conditionalHeaders(decodeValidators(source.lastEtag)), Accept: FEED_ACCEPT };
+    const headers = { ...conditionalHeaders(decodeValidators(source.lastEtag)), Accept: parsePage ? PAGE_ACCEPT : FEED_ACCEPT };
 
     // One signal for the request *and* the body read below: aborting it
     // aborts response.text() too, so a slow-trickling body is covered.
@@ -103,22 +164,7 @@ async function fetchOneSource(
     }
 
     const body = await response.text();
-    const feed = await parser.parseString(body);
-
-    const allowed = allowedCategories(source);
-    const items: NewsItemInput[] = (feed.items ?? [])
-      .filter((item): item is Parser.Item & { link: string; title: string } => Boolean(item.link && item.title))
-      .filter((item) => !allowed || (item.categories ?? []).some((name) => isAllowed(allowed, name)))
-      .map((item) => ({
-        title: item.title.trim(),
-        url: item.link,
-        summary: item.contentSnippet?.trim() || item.summary?.trim() || null,
-        publishedAt: item.isoDate
-          ? new Date(item.isoDate)
-          : item.pubDate
-            ? new Date(item.pubDate)
-            : new Date(),
-      }));
+    const items = parsePage ? parsePage(body) : await parseFeed(source, body);
 
     await newsRepo.upsertItems(source.id, items);
     // Both validators: forum RSS (XenForo) typically sends Last-Modified but no

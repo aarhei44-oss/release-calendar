@@ -30,12 +30,14 @@ export type NewsItemInput = {
 };
 
 /** Upserts by url -- the dedup key. A feed re-publishing the same item (e.g. an
- * edited title) updates the row in place rather than creating a duplicate. */
+ * edited title) updates the row in place rather than creating a duplicate. An
+ * archived item is brought back, since a page can be updated at the same address
+ * months later; pruneOldItems, run right after, archives it again if it is still old. */
 export async function upsertItems(sourceId: string, items: NewsItemInput[]) {
   for (const item of items) {
     await prisma.newsItem.upsert({
       where: { url: item.url },
-      update: { title: item.title, summary: item.summary, publishedAt: item.publishedAt },
+      update: { title: item.title, summary: item.summary, publishedAt: item.publishedAt, archivedAt: null },
       create: { sourceId, ...item },
     });
   }

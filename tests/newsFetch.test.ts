@@ -1,6 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/prisma";
-import { runNewsFetch, startNewsFetch, NEWS_RETENTION_DAYS, NEWS_RUN_COOLDOWN_MS } from "@/lib/news/fetchFeeds";
+import { DIGIMON_TOPICS_URL, parseDigimonTopics } from "@/lib/news/digimonTopics";
+import {
+  runNewsFetch,
+  startNewsFetch,
+  NEWS_PAGE_INTERVAL_MS,
+  NEWS_RETENTION_DAYS,
+  NEWS_RUN_COOLDOWN_MS,
+} from "@/lib/news/fetchFeeds";
 import { decodeValidators, USER_AGENT } from "@/lib/ingest/fetch";
 
 /**
@@ -112,6 +119,30 @@ describe("runNewsFetch: fetching and storing", () => {
 
     const stored = await prisma.newsItem.findMany({ where: { sourceId: source.id }, orderBy: { title: "asc" } });
     expect(stored.map(({ title }) => title)).toEqual(["errata", "sleeves"]);
+  });
+
+  it("titles a post that has no title with its first line", async () => {
+    const source = await createSource();
+    const post = (id: string, text: string) =>
+      `<item><link>${source.feedUrl}/${id}</link><description>${text}</description><pubDate>31 Dec 2026 23:07 +0000</pubDate></item>`;
+    const long = "word ".repeat(40).trim();
+    const body =
+      `<?xml version="1.0"?><rss version="2.0"><channel><title>Posts</title>` +
+      post("1", "Out now!&#xA;&#xA;Find it in stores.") +
+      post("2", "One line") +
+      post("3", long) +
+      post("4", "") +
+      `</channel></rss>`;
+
+    await runNewsFetch({ fetch: vi.fn(async () => response(200, body)) as unknown as typeof globalThis.fetch });
+
+    const stored = await prisma.newsItem.findMany({ where: { sourceId: source.id }, orderBy: { url: "asc" } });
+    expect(stored.map(({ title, summary }) => ({ title, summary }))).toEqual([
+      { title: "Out now!", summary: "Find it in stores." },
+      { title: "One line", summary: null },
+      { title: `${"word ".repeat(24).trim()}…`, summary: long },
+    ]);
+    expect(stored[0].publishedAt.toISOString()).toBe("2026-12-31T23:07:00.000Z");
   });
 
   it("dedups by url on a repeat fetch of the same items", async () => {
@@ -303,7 +334,94 @@ describe("run guard", () => {
   });
 });
 
+function topic(type: string, href: string, title: string, date: string): string {
+  return `<li class="${type}"><a href="${href}"><dl><dt></dt><dd><p>${title}</p><span>${date}</span></dd></dl></a></li>`;
+}
+
+function topicsPage(...topics: string[]): string {
+  return `<div class="topicsCol"><div class="topicsCol_box"><ul class="infoCol topics">${topics.join("")}</ul></div></div>`;
+}
+
+describe("the Digimon home page", () => {
+  it("reads the site's own topics, keeping the newest entry for each address", () => {
+    const items = parseDigimonTopics(
+      topicsPage(
+        topic("cardlist", "cards/index.php?search=true", "ABYSS OF X [BT-28]", "Dec. 18, 2026"),
+        topic("products", "products/deck/st-27/", "Diaboromon [ST-27]", "Dec. 11, 2026"),
+        topic("products", "https://join.carddass.com/en/survey/products/detail/742", "Questionnaire", "Dec. 4, 2026"),
+        topic("rule", "/rule/", "Rule (Q&amp;A) updated", "Dec. 4, 2026"),
+        topic("rule", "/rule/", "Rules Manual updated", "Nov. 20, 2026"),
+        topic("news", "/news/letter.php", "Undated", ""),
+      ),
+    );
+
+    expect(items).toEqual([
+      {
+        title: "Diaboromon [ST-27]",
+        url: "https://world.digimoncard.com/products/deck/st-27/",
+        summary: null,
+        publishedAt: new Date("2026-12-11T00:00:00Z"),
+      },
+      {
+        title: "Rule (Q&A) updated",
+        url: "https://world.digimoncard.com/rule/",
+        summary: null,
+        publishedAt: new Date("2026-12-04T00:00:00Z"),
+      },
+    ]);
+  });
+
+  it("reports a page with no topics as an error", () => {
+    expect(() => parseDigimonTopics("<html></html>")).toThrow(/No topics/);
+  });
+
+  it("is fetched at most once a day", async () => {
+    // The test database may already hold the seeded source.
+    const existing = await prisma.newsFeedSource.findUnique({ where: { feedUrl: DIGIMON_TOPICS_URL } });
+    await prisma.newsFeedSource.upsert({
+      where: { feedUrl: DIGIMON_TOPICS_URL },
+      update: { enabled: true, lastFetchedAt: null },
+      create: { label: "Digimon", feedUrl: DIGIMON_TOPICS_URL, tier: "OFFICIAL" },
+    });
+    const fetchImpl = vi.fn<FetchMock>(async (url) =>
+      url === DIGIMON_TOPICS_URL ? response(200, topicsPage(topic("news", "/news/test-only", "Test", "Dec. 18, 2026"))) : response(304),
+    );
+    const options = { fetch: fetchImpl as unknown as typeof globalThis.fetch };
+    const reads = () => fetchImpl.mock.calls.filter((call) => call[0] === DIGIMON_TOPICS_URL).length;
+
+    try {
+      await runNewsFetch(options);
+      expect(reads()).toBe(1);
+      expect(await prisma.newsItem.count({ where: { url: `${DIGIMON_TOPICS_URL}news/test-only` } })).toBe(1);
+
+      pastCooldown();
+      await runNewsFetch(options);
+      expect(reads()).toBe(1);
+
+      vi.setSystemTime(Date.now() + NEWS_PAGE_INTERVAL_MS);
+      await runNewsFetch(options);
+      expect(reads()).toBe(2);
+    } finally {
+      await prisma.newsItem.deleteMany({ where: { url: `${DIGIMON_TOPICS_URL}news/test-only` } });
+      if (!existing) await prisma.newsFeedSource.delete({ where: { feedUrl: DIGIMON_TOPICS_URL } });
+    }
+  });
+});
+
 describe("runNewsFetch: retention", () => {
+  it("brings back an archived item that is published again", async () => {
+    const source = await createSource();
+    const url = `${source.feedUrl}/rules`;
+    await prisma.newsItem.create({
+      data: { sourceId: source.id, title: "Rules", url, publishedAt: new Date("2020-01-01"), archivedAt: new Date() },
+    });
+    const body = rssFeed([{ title: "Rules updated", link: url, pubDate: new Date().toUTCString() }]);
+
+    await runNewsFetch({ fetch: vi.fn(async () => response(200, body)) as unknown as typeof globalThis.fetch });
+
+    expect((await prisma.newsItem.findUniqueOrThrow({ where: { url } })).archivedAt).toBeNull();
+  });
+
   it("archives items older than the retention window instead of deleting them", async () => {
     const source = await createSource();
     const old = await prisma.newsItem.create({
