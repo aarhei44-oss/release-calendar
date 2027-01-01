@@ -95,6 +95,25 @@ describe("runNewsFetch: fetching and storing", () => {
     expect(updated.lastFetchedAt).not.toBeNull();
   });
 
+  it("stores only the chosen categories of a source that names some", async () => {
+    const source = await createSource();
+    await prisma.newsFeedSource.update({ where: { id: source.id }, data: { includeCategories: ["News", "Products"] } });
+    const item = (title: string, categories: string) =>
+      `<item><title>${title}</title><link>${source.feedUrl}/${title}</link><pubDate>Thu, 17 Sep 2026 12:00:00 GMT</pubDate>${categories}</item>`;
+    const body =
+      `<?xml version="1.0"?><rss version="2.0"><channel><title>Mixed</title>` +
+      item("errata", "<category><![CDATA[News]]></category>") +
+      item("sleeves", `<category domain="x">products</category><category>Overview</category>`) +
+      item("betting", "<category>Overview</category>") +
+      item("unfiled", "") +
+      `</channel></rss>`;
+
+    await runNewsFetch({ fetch: vi.fn(async () => response(200, body)) as unknown as typeof globalThis.fetch });
+
+    const stored = await prisma.newsItem.findMany({ where: { sourceId: source.id }, orderBy: { title: "asc" } });
+    expect(stored.map(({ title }) => title)).toEqual(["errata", "sleeves"]);
+  });
+
   it("dedups by url on a repeat fetch of the same items", async () => {
     const source = await createSource();
     const body = rssFeed([{ title: "Repeated", link: `${source.feedUrl}/repeated`, pubDate: "Thu, 17 Sep 2026 12:00:00 GMT" }]);

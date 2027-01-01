@@ -981,6 +981,8 @@ model NewsFeedSource {
   // ProviderEtag uses, chosen over a migration).
   lastEtag            String?
   lastError           String?
+  /// Category names (string[]). When set, only items filed under one of them are stored.
+  includeCategories   Json?
   createdAt           DateTime       @default(now())
 
   install TcgProfileInstall? @relation(fields: [tcgProfileInstallId], references: [id], onDelete: SetNull)

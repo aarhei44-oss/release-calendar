@@ -55,6 +55,19 @@ type FetchOptions = {
   sourceTimeoutMs?: number;
 };
 
+/** A source's category allowlist, lower-cased, or null when it takes everything. */
+function allowedCategories(source: EnabledSource): Set<string> | null {
+  const names = source.includeCategories;
+  if (!Array.isArray(names)) return null;
+  return new Set(names.filter((name): name is string => typeof name === "string").map((name) => name.toLowerCase()));
+}
+
+/** rss-parser types a category as a string, but returns an object for one that has attributes. */
+function isAllowed(allowed: Set<string>, category: unknown): boolean {
+  const name = typeof category === "string" ? category : (category as { _?: unknown } | null)?._;
+  return typeof name === "string" && allowed.has(name.trim().toLowerCase());
+}
+
 /** One source's fetch, isolated so a single feed failing (dead URL, malformed
  * XML, a timeout) never stops the rest of the run -- same principle
  * lib/ingest/orchestrate.ts applies per-candidate during a scan.
@@ -92,8 +105,10 @@ async function fetchOneSource(
     const body = await response.text();
     const feed = await parser.parseString(body);
 
+    const allowed = allowedCategories(source);
     const items: NewsItemInput[] = (feed.items ?? [])
       .filter((item): item is Parser.Item & { link: string; title: string } => Boolean(item.link && item.title))
+      .filter((item) => !allowed || (item.categories ?? []).some((name) => isAllowed(allowed, name)))
       .map((item) => ({
         title: item.title.trim(),
         url: item.link,

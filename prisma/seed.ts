@@ -6,7 +6,7 @@ import { prisma } from "../lib/prisma";
 // read from this column -- see ingest-v2-plan.md.
 //
 // This seed creates games and news sources only, never product sets or release
-// events: it runs on every production boot (SEED_ON_BOOT), and placeholder
+// events: it can run on every boot (SEED_ON_BOOT), and placeholder
 // releases seeded there ended up as fake rows in front of real users. Sets and
 // events come from the ingest pipeline alone. The sample rows the Playwright
 // suite needs live in prisma/seed-e2e.ts, which only playwright.config.ts runs.
@@ -156,17 +156,27 @@ const LAUNCH_PACKAGES = [
 // (Total Cards' FAB and Digimon atoms stopped in 2024-25; Bleeding Cool's FAB
 // tag stopped in 2024) or the wrong content (Bleeding Cool's Digimon tag is
 // video game/anime news, not the card game).
-const NEWS_FEED_SOURCES = [
+//
+// Fourth pass (2026-12-31). With the Will began answering 403 in November, so
+// the three blocked feeds moved to RETIRED_FEED_URLS; Digimon has no feed until
+// one turns up. Gundam, Union Arena and Flesh and Blood got their first feeds:
+// the .gg ones are fan sites (same network as Riftbound.gg) that mostly repost
+// the publisher's own news. OnePiece.gg files gambling advertorials under
+// "Overview", so only its News and Products categories are taken.
+//
+// Production doesn't run this seed on boot: a change here also needs a migration
+// (see 20261231030000_add_news_category_filter).
+const NEWS_FEED_SOURCES: Array<{
+  packageSlug: string;
+  label: string;
+  feedUrl: string;
+  tier: "COMMUNITY" | "RETAILER";
+  includeCategories?: string[];
+}> = [
   {
     packageSlug: "magic-the-gathering",
     label: "MTGGoldfish",
     feedUrl: "https://www.mtggoldfish.com/feed",
-    tier: "COMMUNITY",
-  },
-  {
-    packageSlug: "pokemon-tcg",
-    label: "PokeBeach — Front Page News",
-    feedUrl: "https://www.pokebeach.com/forums/forum/front-page-news.18/index.rss",
     tier: "COMMUNITY",
   },
   {
@@ -179,12 +189,6 @@ const NEWS_FEED_SOURCES = [
     packageSlug: "yugioh-tcg",
     label: "Bleeding Cool — Yu-Gi-Oh!",
     feedUrl: "https://bleedingcool.com/games/tabletop/card-games/yu-gi-oh/feed/",
-    tier: "COMMUNITY",
-  },
-  {
-    packageSlug: "disney-lorcana",
-    label: "Lorcana Player",
-    feedUrl: "https://lorcanaplayer.com/feed/",
     tier: "COMMUNITY",
   },
   {
@@ -212,12 +216,53 @@ const NEWS_FEED_SOURCES = [
     tier: "COMMUNITY",
   },
   {
-    packageSlug: "digimon-card-game",
-    label: "With the Will — Announcements & News",
-    feedUrl: "https://withthewill.net/forums/announcements-and-news.10/index.rss",
+    packageSlug: "gundam-card-game",
+    label: "GundamCard.gg",
+    feedUrl: "https://gundamcard.gg/feed/",
     tier: "COMMUNITY",
   },
-] as const;
+  {
+    packageSlug: "union-arena-tcg",
+    label: "UnionArena.gg",
+    feedUrl: "https://unionarena.gg/feed/",
+    tier: "COMMUNITY",
+  },
+  {
+    packageSlug: "flesh-and-blood",
+    label: "FaBTCG.gg",
+    feedUrl: "https://fabtcg.gg/feed/",
+    tier: "COMMUNITY",
+  },
+  {
+    packageSlug: "flesh-and-blood",
+    label: "Star City Games — Flesh and Blood",
+    feedUrl: "https://articles.starcitygames.com/flesh-and-blood/feed/",
+    tier: "COMMUNITY",
+  },
+  {
+    packageSlug: "riftbound",
+    label: "Star City Games — Riftbound",
+    feedUrl: "https://articles.starcitygames.com/riftbound/feed/",
+    tier: "COMMUNITY",
+  },
+  {
+    packageSlug: "one-piece-tcg",
+    label: "OnePiece.gg",
+    feedUrl: "https://onepiece.gg/feed/",
+    tier: "COMMUNITY",
+    includeCategories: ["News", "Products"],
+  },
+];
+
+/**
+ * Feeds that answer 403 from the production server. Listed so that a database
+ * seeded before they were dropped stops fetching them.
+ */
+const RETIRED_FEED_URLS = [
+  "https://www.pokebeach.com/forums/forum/front-page-news.18/index.rss",
+  "https://lorcanaplayer.com/feed/",
+  "https://withthewill.net/forums/announcements-and-news.10/index.rss",
+];
 
 async function main() {
   for (const pkg of LAUNCH_PACKAGES) {
@@ -268,15 +313,26 @@ async function main() {
 
     await prisma.newsFeedSource.upsert({
       where: { feedUrl: source.feedUrl },
-      update: { label: source.label, tier: source.tier, tcgProfileInstallId: install.id },
+      update: {
+        label: source.label,
+        tier: source.tier,
+        tcgProfileInstallId: install.id,
+        includeCategories: source.includeCategories,
+      },
       create: {
         label: source.label,
         feedUrl: source.feedUrl,
         tier: source.tier,
         tcgProfileInstallId: install.id,
+        includeCategories: source.includeCategories,
       },
     });
   }
+
+  await prisma.newsFeedSource.updateMany({
+    where: { feedUrl: { in: RETIRED_FEED_URLS } },
+    data: { enabled: false },
+  });
 
   console.log("Seed complete.");
 }
