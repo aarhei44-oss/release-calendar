@@ -46,8 +46,8 @@ volume.
 Building this image (`npm ci` + `next build`) wants well over 1GB of RAM --
 comfortably possible on a laptop or a beefy CI runner, but it'll OOM a
 small (e.g. 1GB) droplet. `.github/workflows/docker-publish.yml` builds on
-GitHub's runners and pushes to GHCR on every push to `main`; the server
-then only ever pulls:
+GitHub's runners and pushes to GHCR on every push to `main`, once type
+checks, lint and tests have passed there; the server then only ever pulls:
 
 ```bash
 git pull                                          # get docker-compose.registry.yml + .env template

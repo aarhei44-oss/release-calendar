@@ -15,7 +15,46 @@ permissions:
   packages: write
 
 jobs:
+  # Nothing is built or deployed unless both of these pass.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx next typegen
+      - run: npm run typecheck
+      - run: npm run lint
+
+  # Test files share one SQLite database, so they run one at a time. Each shard
+  # has a machine, and therefore a database, of its own.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npm test -- --shard=${{ matrix.shard }}/3
+
   build-and-push:
+    needs: [check, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
